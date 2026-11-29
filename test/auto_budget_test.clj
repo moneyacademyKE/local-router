@@ -78,6 +78,37 @@
            (select-keys (:diagnostics res) [:bid :chainDepth :gateCounts :orderSource])))
     (is (= {:count 1 :cheapest ["cb/deepseek-v4"]} (get-in res [:diagnostics :unscored])))))
 
+(deftest a-supporting-board-admits-a-model-the-index-does-not-name
+  (let [res (run-node-eval
+             (str
+              "import { buildAutoSnapshot } from './src/router/auto.js';
+               import { MARKET_CHAINS } from './src/router/chains.js';
+               import { intelligenceFromBoards } from './src/router/intelligence.js';
+               const chain = MARKET_CHAINS['infered/auto-budget'];
+               " model-fn "
+               const index = {ranking: [{model: 'grok-4-7', score: 35}, {model: 'gemini-4-carbon', score: 60}]};
+               const support = [{url: 'eci', weight: 4, payload: {ranking: [
+                 {model: 'grok-4-7', score: 10}, {model: 'gpt-6-sol', score: 40}, {model: 'kimi-k3', score: 20}
+               ]}}];
+               const board = intelligenceFromBoards(index, support);
+               const feed = {data: [
+                 model('grok/grok-4.7', [0.30]),
+                 model('cx/gpt-6-sol', [0.40, 0.80]),
+                 model('cb/kimi-k3', [0.10]),
+                 model('cb/deepseek-v4', [0.04])
+               ]};
+               const snapshot = buildAutoSnapshot(feed, 7200000, chain, board);
+               console.log(JSON.stringify({
+                 sources: snapshot.models.map(m => [m.modelId, m.score, m.scoreSource]),
+                 unscored: snapshot.unscored,
+                 support: snapshot.intelligence.support.map(s => [s.url, s.weight])
+               }));"))]
+    (is (= [["cx/gpt-6-sol" 60 "blended"] ["cb/kimi-k3" 47.5 "blended"] ["grok/grok-4.7" 35 "board"]]
+           (:sources res))
+        "an index score stays put; a family named only by a supporting board enters on the mapped score")
+    (is (= ["cb/deepseek-v4"] (:unscored res)) "a family on no board is still left out")
+    (is (= [["eci" 4]] (:support res)))))
+
 (deftest served-order-is-measured-intelligence-per-dollar
   (let [res (run-node-eval
              (str

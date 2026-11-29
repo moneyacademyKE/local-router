@@ -80,6 +80,36 @@
         "a neighbouring version, a preview, a region variant and an unscored model borrow nothing")
     (is (= {:score 35.5 :source "recorded"} (:withoutBoard res)))))
 
+(deftest a-supporting-board-fills-a-gap-without-moving-the-index
+  (let [res (run-node-eval
+             "import { intelligenceFor, intelligenceFromBoards } from './src/router/intelligence.js';
+              const index = {ranking: [
+                {model: 'grok-4-7', score: 35}, {model: 'gpt-6-1-terra', score: 51}, {model: 'gemini-4-carbon', score: 60}
+              ]};
+              const support = [
+                {url: 'eci', weight: 4, payload: {ranking: [
+                  {model: 'grok-4-7', score: 10}, {model: 'gpt-6-sol', score: 30}, {model: 'kimi-k3', score: 20}
+                ]}},
+                {url: 'broken', weight: 2, payload: {ranking: [{model: 'x', score: 'high'}]}},
+                {url: 'zero', weight: 0, payload: {ranking: [{model: 'gpt-6-sol', score: 1}]}}
+              ];
+              const board = intelligenceFromBoards(index, support);
+              const pick = (id) => intelligenceFor(id, {board, recorded: {}});
+              console.log(JSON.stringify({
+                grok: pick('grok/grok-4.7'), terra: pick('oai/gpt-6.1-terra'), carbon: pick('ag/gemini-4-carbon'),
+                sol: pick('cx/gpt-6-sol'), kimi: pick('cb/kimi-k3'), none: pick('zai/glm-5.4'),
+                support: board.support.map(s => [s.url, s.weight])
+              }));")]
+    (is (= {:score 35 :source "board"} (:grok res)) "an index score is the score, whatever a supporting board says")
+    (is (= {:score 51 :source "board"} (:terra res)))
+    (is (= {:score 60 :source "board"} (:carbon res)))
+    (is (= "blended" (get-in res [:sol :source])) "a family absent from the index takes the supporting boards")
+    (is (= ["eci"] (get-in res [:sol :sources])))
+    (is (<= 35 (:score (:sol res)) 60) "the mapped score stays inside the index's own range")
+    (is (< (:score (:kimi res)) (:score (:sol res))) "a lower percentile stays a lower index score")
+    (is (nil? (:none res)) "a family on no board is still unscored")
+    (is (= [["eci" 4]] (:support res)) "a malformed board and a zero weight never enter the blend")))
+
 (deftest a-board-is-only-what-it-claims-to-be
   (let [res (run-node-eval
              "import { intelligenceFromBoard } from './src/router/intelligence.js';
@@ -101,49 +131,62 @@
                " board "
                const period = 500, now = period * INTELLIGENCE_PERIOD_MS + 1000;
                const text = JSON.stringify(board);
-               // one run: a D1 that holds `rows`, and a board endpoint that answers `reply()`
-               const run = async ({ rows = {}, reply, failWrite = false, withDb = true }) => {
+               const supportBoard = { ranking: [{ model: 'gpt-6-sol', score: 9 }] };
+               // one run: a D1 that holds `rows`. The index answers `reply()`. A supporting
+               // board answers only when `support` is up, and a dead one drops out.
+               const run = async ({ rows = {}, reply, support = 'down', failWrite = false, withDb = true }) => {
                  const calls = [], writes = [];
                  const db = { prepare(sql) { return { bind(...args) { return {
                    async first() { for (const id of Object.keys(rows)) if (sql.includes(\"'\" + id + \"'\")) return rows[id]; return null; },
                    async run() { writes.push([sql, args]); if (failWrite) throw new Error('D1 is read-only');
                      for (const id of Object.keys(rows)) if (sql.includes(\"'\" + id + \"'\")) rows[id] = {hour: args[0], payload: args[1]}; }
                  }; } }; } };
-                 const fetchFn = async (url, opts) => { calls.push([url, opts.headers.Accept]); return reply(); };
+                 const fetchFn = async (url, opts) => {
+                   calls.push([url, opts.headers.Accept]);
+                   if (url !== INTELLIGENCE_BOARD_URL) {
+                     if (support !== 'up') return new Response('nope', {status: 500});
+                     return new Response(JSON.stringify(supportBoard), {status: 200});
+                   }
+                   return reply();
+                 };
                  const loaded = await loadIntelligence(withDb ? { ROUTING_DB: db } : {}, fetchFn, now);
-                 return { board: loaded && { models: loaded.models, stale: Boolean(loaded.stale), source: loaded.source }, calls, writes };
+                 return { board: loaded && { models: loaded.models, stale: Boolean(loaded.stale), source: loaded.source,
+                   support: (loaded.support || []).length }, calls, writes };
                };
                const up = () => new Response(text, {status: 200});
                const down = () => new Response('nope', {status: 500});
                const old = () => ({ [INTELLIGENCE_ROW_ID]: { hour: period - 1, payload: text } });
                const served = await run({ rows: { [INTELLIGENCE_ROW_ID]: { hour: period, payload: text } },
                  reply: () => { throw new Error('a current row is served, never refreshed'); } });
-               const refreshed = await run({ rows: old(), reply: up });
+               const refreshed = await run({ rows: old(), reply: up, support: 'up' });
                const stale = await run({ rows: old(), reply: down });
                const none = await run({ reply: down });
-               const garbage = await run({ reply: () => new Response('{}', {status: 200}) });
+               const garbage = await run({ reply: () => new Response('{}', {status: 200}), support: 'up' });
                const unwritable = await run({ failWrite: true, reply: up });
-               const noDb = await run({ withDb: false, reply: up });
+               const noDb = await run({ withDb: false, reply: up, support: 'up' });
                console.log(JSON.stringify({ served, refreshed, stale, none, garbage, unwritable, noDb }));"))]
-    (is (= {:board {:models 7 :stale false :source "https://models.fru.dev/api/boards/aa-intelligence"} :calls [] :writes []}
+    (is (= {:board {:models 7 :stale false :source "https://models.fru.dev/api/boards/aa-intelligence" :support 0}
+            :calls [] :writes []}
            (:served res))
         "this period's row is served without a single request to the board")
     (let [{:keys [board calls]} (:refreshed res)]
-      (is (= {:models 7 :stale false :source "https://models.fru.dev/api/boards/aa-intelligence"} board))
-      (is (= [["https://models.fru.dev/api/boards/aa-intelligence" "application/json"]] calls)
-          "an expired row is replaced by one read of the published board"))
+      (is (= {:models 7 :stale false :source "https://models.fru.dev/api/boards/aa-intelligence" :support 5} board)
+          "five live supporting boards enter the same row; the index stays the scale")
+      (is (= "https://models.fru.dev/api/boards/aa-intelligence" (ffirst calls))
+          "an expired row is replaced, starting with the intelligence index")
+      (is (= 6 (count calls)) "the five supporting boards are read in the same refresh"))
     (is (= ["INSERT INTO auto_chain_snapshot (id, hour, payload) VALUES ('auto-intelligence', ?1, ?2) "
             "ON CONFLICT(id) DO UPDATE SET hour=excluded.hour, payload=excluded.payload "
             "WHERE excluded.hour > auto_chain_snapshot.hour"]
            (clojure.string/split (first (first (:writes (:refreshed res)))) #"(?=ON CONFLICT|WHERE )"))
         "the board is kept under its own row id, and an older read can never overwrite a newer one")
-    (is (= {:board {:models 7 :stale true :source "https://models.fru.dev/api/boards/aa-intelligence"}
+    (is (= {:board {:models 7 :stale true :source "https://models.fru.dev/api/boards/aa-intelligence" :support 0}
             :calls [["https://models.fru.dev/api/boards/aa-intelligence" "application/json"]] :writes []}
            (:stale res))
-        "a dead board serves the last one read, labelled stale")
+        "a dead index serves the last one read, labelled stale, and never reads the supporting boards")
     (is (nil? (:board (:none res))) "...and with no board on record the caller is told so (it then ranks by recorded scores)")
     (is (nil? (:board (:garbage res))) "a 200 that is not a board is not a board")
-    (is (= {:models 7 :stale false :source "https://models.fru.dev/api/boards/aa-intelligence"} (:board (:unwritable res)))
+    (is (= {:models 7 :stale false :source "https://models.fru.dev/api/boards/aa-intelligence" :support 0} (:board (:unwritable res)))
         "a failed write loses nothing: the board that was just read is still returned")
-    (is (= {:models 7 :stale false :source "https://models.fru.dev/api/boards/aa-intelligence"} (:board (:noDb res))))
-    (is (= 1 (count (:calls (:noDb res)))))))
+    (is (= {:models 7 :stale false :source "https://models.fru.dev/api/boards/aa-intelligence" :support 5} (:board (:noDb res))))
+    (is (= 6 (count (:calls (:noDb res)))))))
