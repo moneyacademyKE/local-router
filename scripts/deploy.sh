@@ -56,21 +56,30 @@ echo "== 1/5  remote D1 migrations (${DB_NAME}) =="
 wrangler d1 migrations apply "$DB_NAME" --remote
 
 echo "== 2/5  deploy (wrangler 4.163.0) =="
-wrangler deploy
+# The build marker: /v1/models reports this sha and step 3 requires it, so
+# the wait cannot pass while the PREVIOUS version still answers — comparing
+# products alone is blind whenever a build changes no products.
+BUILD_SHA="$(git rev-parse --short HEAD)"
+wrangler deploy --define "BUILD_ID:\"${BUILD_SHA}\""
 
 echo "== 3/5  wait for this version to answer ${BASE_URL} =="
 # A fresh version takes a few seconds to reach every edge, and busting the
 # cache before then is not a no-op. On 2026-11-25 the request after the bust
 # was answered by the previous version: it rebuilt the infered/auto row with
-# ITS chain and left glm-5.4 unevaluated for the rest of the hour.
+# ITS chain and left glm-5.4 unevaluated for the rest of the hour. On
+# 2026-11-29 a second race slipped through: the product list was IDENTICAL
+# between builds, so comparing products passed while the old version still
+# answered — the wait now also requires this build's sha from /v1/models.
 sleep 10
 for attempt in $(seq 1 20); do
-  LIVE="$(curl -s -m 15 "${BASE_URL}/v1/models" | jq -r '[.data[].id] | sort | join(" ")' 2>/dev/null || true)"
-  [ "${LIVE}" = "${PRODUCTS}" ] && break
+  MODELS_JSON="$(curl -s -m 15 "${BASE_URL}/v1/models" || true)"
+  LIVE="$(printf '%s' "${MODELS_JSON}" | jq -r '[.data[].id] | sort | join(" ")' 2>/dev/null || true)"
+  LIVE_BUILD="$(printf '%s' "${MODELS_JSON}" | jq -r '.build // empty' 2>/dev/null || true)"
+  [ "${LIVE}" = "${PRODUCTS}" ] && [ "${LIVE_BUILD}" = "${BUILD_SHA}" ] && break
   sleep 3
 done
-[ "${LIVE}" = "${PRODUCTS}" ] || {
-  echo "deploy check failed: ${BASE_URL}/v1/models lists [${LIVE}], this build declares [${PRODUCTS}]" >&2
+[ "${LIVE}" = "${PRODUCTS}" ] && [ "${LIVE_BUILD}" = "${BUILD_SHA}" ] || {
+  echo "deploy check failed: ${BASE_URL}/v1/models lists [${LIVE}] build [${LIVE_BUILD}], this build declares [${PRODUCTS}] build [${BUILD_SHA}]" >&2
   exit 1
 }
 

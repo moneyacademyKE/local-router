@@ -6,6 +6,9 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
+  "define": {
+    "BUILD_ID": "\"local\""
+  },
   "triggers": { "crons": ["0,30 * * * *"] },
   "vars": {
     "INFERHUB_BASE_URL": "https://api.inferhub.dev/v1",

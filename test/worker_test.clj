@@ -59,6 +59,7 @@
                 console.log(JSON.stringify({
                   healthStatus: healthJson.status,
                   modelsCount: modelsJson.data.length,
+                  build: modelsJson.build,
                   hasGlmBudget: modelsJson.data.some(m => m.id === 'infered/glm-budget'),
                   hasAstraBudget: modelsJson.data.some(m => m.id === 'infered/astra-budget'),
                   hasAstraTerra: modelsJson.data.some(m => m.id === 'infered/astra-terra'),
@@ -76,6 +77,8 @@
                 }));")]
       (is (= "healthy" (:healthStatus res)))
       (is (= 8 (:modelsCount res)) "all eight chain products are listed")
+    (is (= "local" (:build res))
+        "the models listing states which build is answering, so a deploy gate can require this build's sha (2026-11-29 race)")
       (is (:hasGlmBudget res))
       (is (:hasAstraBudget res))
       (is (:hasAstraTerra res))

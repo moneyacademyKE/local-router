@@ -219,7 +219,13 @@ export default {
 
       return jsonResponse({
         object: "list",
-        data: virtualModels
+        data: virtualModels,
+        // Which build is answering. The deploy gate compares this to the git
+        // sha the deploy script injects (wrangler --define), so a
+        // version-propagation race cannot pass a blind product-list check:
+        // identical products between builds let the OLD version rebuild the
+        // cache rows after a bust (2026-11-29). Local dev answers "local".
+        build: typeof BUILD_ID !== "undefined" ? BUILD_ID : "local"
       });
     }
 
