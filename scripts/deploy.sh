@@ -44,9 +44,13 @@ wrangler() { bunx wrangler@4.163.0 "$@" --config "$CONFIG"; }
 # listed here. A chain added to src/router/chains.js brings its own D1 rows
 # (infered/auto-budget arrived 2026-11-25 with two), and must not need a second
 # edit in this script to have them busted and its order read back.
-src_js="import { MARKET_CHAINS, chainParameters } from './src/router/chains.js'; import { VIRTUAL_ALIASES } from './src/router/catalog.js';"
+src_js="import { MARKET_CHAINS, chainParameters } from './src/router/chains.js'; import { VIRTUAL_ALIASES } from './src/router/catalog.js'; import { INTELLIGENCE_ROW_ID } from './src/router/intelligence.js';"
 CHAINS="$(node --input-type=module -e "${src_js} console.log(Object.keys(MARKET_CHAINS).map(k => k.replace('infered/', '')).join(' '))")"
-ROWS="$(node --input-type=module -e "${src_js} const ids = ['auto-health', ...Object.values(MARKET_CHAINS).flatMap(c => [c.rowId, c.quotaRowId])]; console.log(ids.map(id => \"'\" + id + \"'\").join(', '))")"
+# The intelligence row is busted with the chains: a rebuild that keeps a
+# current-period board row serves the OLD board with the NEW code (2026-11-29:
+# the blend shipped but stayed dark for a whole period because this row was
+# missing from the bust). The id comes from intelligence.js, never restated.
+ROWS="$(node --input-type=module -e "${src_js} const ids = [INTELLIGENCE_ROW_ID, 'auto-health', ...Object.values(MARKET_CHAINS).flatMap(c => [c.rowId, c.quotaRowId])]; console.log(ids.map(id => \"'\" + id + \"'\").join(', '))")"
 PRODUCTS="$(node --input-type=module -e "${src_js} console.log(Object.keys(VIRTUAL_ALIASES).sort().join(' '))")"
 # What a chain fixes, read from the code: a declared chain its member list, a
 # discovered one its parameters (its candidates come from the live market).
