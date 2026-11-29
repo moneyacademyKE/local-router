@@ -11,6 +11,7 @@
 import { loadHealth, applyValueRanking } from "./health.js";
 import { AUTO_MODEL, MARKET_CHAINS, chainParameters } from "./chains.js";
 import { familyKeys, intelligenceFor, intelligenceProvenance, loadIntelligence } from "./intelligence.js";
+import { versionPriors } from "./version-prior.js";
 
 export const AUTO_HOUR_MS = 60 * 60 * 1000;
 // Heartbeat cadence (owner directive 2026-11-11): measured availability and
@@ -95,17 +96,22 @@ function chainCandidates(chain, entries, board) {
   if (!chain.discover) return { candidates: chain.members, unscored: new Set() };
   const candidates = [];
   const unscored = new Set();
+  // Version priors (owner directive 2026-11-29): an unscored family can still
+  // rank when a scored predecessor exists in the same series. Built once per
+  // snapshot from the same universe the loop below ranks.
+  const priors = versionPriors(entries.map(e => e?.id).filter(Boolean), { board });
   for (const entry of entries) {
     // The feed also lists canonical ids with no book of their own. Nothing
     // can be bought from an entry without pricing, and a model whose output
     // is an image cannot answer a chat completion.
     if (!entry?.id || !entry.pricing) continue;
     if (entry.output_modality && entry.output_modality !== "text") continue;
-    const found = intelligenceFor(entry.id, { board });
+    const found = intelligenceFor(entry.id, { board, priors });
     // An owner exclusion is final: neither a candidate nor a gap in the record.
     if (found && !isChainMember(chain, { modelId: entry.id, score: found.score })) continue;
     candidates.push(found
-      ? { id: entry.id, score: found.score, scoreSource: found.source }
+      ? { id: entry.id, score: found.score, scoreSource: found.source,
+          ...(found.anchor ? { anchor: found.anchor } : {}) }
       : { id: entry.id });
     if (!found) unscored.add(entry.id);
   }
@@ -119,7 +125,7 @@ export function buildAutoSnapshot(feed, now = Date.now(), chain = MARKET_CHAINS[
   const models = [];
   const excluded = [];
   const unscoredUnderBid = [];
-  for (const { id, score, scoreSource } of candidates) {
+  for (const { id, score, scoreSource, anchor } of candidates) {
     const entry = entries.get(id);
     const pricing = entry?.pricing;
     const prompt = minAsk(pricing?.asks_in, pricing?.min_ask_in);
@@ -157,7 +163,8 @@ export function buildAutoSnapshot(feed, now = Date.now(), chain = MARKET_CHAINS[
     const depthPrice = inCap[inCap.length - 1];
     const effectiveBlended = Number(((0.25 * effectiveInput) + (0.75 * depthPrice)).toFixed(6));
     models.push({ modelId: id, ...(Number.isFinite(score) ? { score } : {}),
-      ...(scoreSource ? { scoreSource } : {}), prompt, completion: asks[0],
+      ...(scoreSource ? { scoreSource } : {}), ...(anchor ? { anchor } : {}),
+      prompt, completion: asks[0],
       askCount: asks.length, inCapDepth: inCap.length, depthPrice, thinBook,
       supportsCache, effectiveInput, effectiveBlended });
   }

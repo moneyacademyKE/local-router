@@ -382,10 +382,10 @@
               const both = await run(false);
               console.log(JSON.stringify({both, oneDead: await run(true), cap: QUOTA_PROBE_CAP}));")]
     (is (= 12 (:cap res)))
-    (is (= [["cx/gpt-6-astra" "1" 8]]
-           (take 1 (:probes (:both res))))
-        "the discovered auto chain probes its scored head under the $1.00 bid; unscored sol and qwen are not members of it")
-    (let [budget (drop 1 (:probes (:both res)))]
+    (is (= [["cx/gpt-6.2-sol" "1" 8] ["cx/gpt-6-astra" "1" 8]]
+           (filter #(= "1" (second %)) (:probes (:both res))))
+        "the auto chain's head: sol enters on a version prior over the recorded gpt-6.1-sol (55.5) and outscores astra per dollar at its cheaper ask; astra keeps its recorded 57; qwen4-max stays out — no scored sibling in its series")
+    (let [budget (filter #(= "0.5" (second %)) (:probes (:both res)))]
       (is (= 12 (count budget)) "a discovered chain of 21 scored members probes only its served head")
       (is (every? #(= ["0.5" 8] (rest %)) budget) "every budget probe carries the $0.50 bid")
       (is (= "grok/grok-4.7" (ffirst budget)) "the head is the best value, probed first"))

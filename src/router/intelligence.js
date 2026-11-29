@@ -122,6 +122,11 @@ function indexAtPercentile(sorted, percentile) {
 
 export const RECORDED_INTELLIGENCE = indexScores(RECORDED);
 
+/** The recorded rows as written — vendor ids with their scores. The version
+ * prior (./version-prior.js) parses a series and version out of these names,
+ * and a normalised family key cannot be un-normalised back into one. */
+export const RECORDED_MODELS = RECORDED;
+
 /** Validates one board payload into a family lookup. A number is only ever
  * read from `score`; a malformed or empty board is `null`. */
 export function boardIndex(payload) {
@@ -152,6 +157,9 @@ export function intelligenceFromBoards(indexPayload, supporting = []) {
     capturedAt: indexPayload.board?.capturedAt ?? null,
     models: primary.scored.length,
     verified: primary.scored.filter(r => r?.verified === true).length,
+    // The raw rows, kept for the version prior's series parsing: an anchor is
+    // a NAME with a score, and a normalised key cannot be turned back into one.
+    scored: primary.scored,
     index: primary.index,
     sorted: Object.values(primary.index).sort((a, b) => a - b),
     support
@@ -187,8 +195,12 @@ function supportingScore(keys, board) {
 
 /** The score of one feed entry. The intelligence index wins outright. A family
  * the index does not name takes the weighted supporting boards. The recorded
- * scores are only the cold start. `null` when none of them knows the family. */
-export function intelligenceFor(feedId, { board = null, recorded = RECORDED_INTELLIGENCE } = {}) {
+ * scores are only the cold start. Behind all three, a version prior
+ * (./version-prior.js, owner directive 2026-11-29) can place a family a scored
+ * predecessor already ranks: a declared policy, marked `version-prior` with
+ * its anchor named, never a measurement. `null` when none of them knows the
+ * family — a missing score stays a gap rather than a guess. */
+export function intelligenceFor(feedId, { board = null, recorded = RECORDED_INTELLIGENCE, priors = null } = {}) {
   const keys = familyKeys(feedId);
   for (const key of keys) {
     if (board?.index && board.index[key] !== undefined) return { score: board.index[key], source: "board" };
@@ -197,6 +209,10 @@ export function intelligenceFor(feedId, { board = null, recorded = RECORDED_INTE
   if (blended) return blended;
   for (const key of keys) {
     if (recorded[key] !== undefined) return { score: recorded[key], source: "recorded" };
+  }
+  for (const key of keys) {
+    const prior = priors?.[key];
+    if (prior !== undefined) return { score: prior.score, source: "version-prior", anchor: prior.anchor };
   }
   return null;
 }
