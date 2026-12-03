@@ -389,12 +389,13 @@
       (is (= 12 (count budget)) "a discovered chain of 21 scored members probes only its served head")
       (is (every? #(= ["0.5" 8] (rest %)) budget) "every budget probe carries the $0.50 bid")
       (is (= "grok/grok-4.7" (ffirst budget)) "the head is the best value, probed first"))
-    (is (= ["auto-intelligence" "auto" "auto-quota" "auto-budget" "auto-budget-quota"]
+    (is (= ["auto-intelligence" "auto" "auto-quota" "auto-budget" "auto-budget-quota" "auto-plus" "auto-plus-quota"]
            (:written (:both res)))
         "the board row is written by the FIRST discovered chain's refresh — auto reads it too now — and each chain keeps its own rows")
     (is (empty? (:errors (:both res))))
-    (is (= 12 (count (:probes (:oneDead res)))))
-    (is (= ["auto-intelligence" "auto-budget" "auto-budget-quota"] (:written (:oneDead res))))
+    (is (= 24 (count (:probes (:oneDead res))))
+        "auto's dead book skips only auto; auto-plus still measures its own head")
+    (is (= ["auto-intelligence" "auto-budget" "auto-budget-quota" "auto-plus" "auto-plus-quota"] (:written (:oneDead res))))
     (is (= 1 (count (:errors (:oneDead res)))))
     (is (.contains (first (:errors (:oneDead res))) "infered/auto skipped")
         "a dead book is logged and skipped; the other chain is still measured")))
@@ -421,6 +422,30 @@
     (is (nil? (:chainFallback res))
         "terminal on purpose — a declared fallback chain could serve above the ceiling")
     (is (true? (:listed res)))))
+
+(deftest plus-chain-is-a-listed-product-under-one-fifty
+  (let [res (run-node-eval
+             "import { canonicalModelName, resolveVirtualModel, resolveStrongLink, CHAIN_FALLBACKS, VIRTUAL_ALIASES } from './src/router/catalog.js';
+              import { MARKET_CHAINS, chainParameters } from './src/router/chains.js';
+              const chain = MARKET_CHAINS['infered/auto-plus'];
+              console.log(JSON.stringify({bare: canonicalModelName(' Auto-Plus '), prefixed: canonicalModelName('infered/auto-plus'),
+                members: resolveVirtualModel('infered/auto-plus'), discover: chain.discover, hasMembers: 'members' in chain,
+                parameters: chainParameters(chain),
+                strongLink: resolveStrongLink('infered/auto-plus'), chainFallback: CHAIN_FALLBACKS['infered/auto-plus'] ?? null,
+                listed: Object.keys(VIRTUAL_ALIASES).includes('infered/auto-plus'),
+                products: Object.keys(VIRTUAL_ALIASES).length}));")]
+    (is (= "infered/auto-plus" (:bare res)) "the bare name is the same product")
+    (is (= "infered/auto-plus" (:prefixed res)))
+    (is (= [] (:members res)) "the catalog lists the name and no members")
+    (is (true? (:discover res)))
+    (is (false? (:hasMembers res)))
+    (is (= {:maxOutputPrice 1.5 :order "measured-value" :refreshMs 300000 :exclude ["gemini4argon"]}
+           (:parameters res))
+        "the only difference from auto is the $1.50 ceiling")
+    (is (nil? (:strongLink res)))
+    (is (nil? (:chainFallback res)) "terminal: a fallback could serve above $1.50")
+    (is (true? (:listed res)))
+    (is (= 9 (:products res)) "six cascades plus three market chains")))
 
 (deftest a-dead-board-still-builds-the-chain-from-recorded-scores
   (let [res (run-node-eval

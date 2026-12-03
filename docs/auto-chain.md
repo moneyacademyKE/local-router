@@ -1,6 +1,6 @@
 # `infered/auto`
 
-> Two market chains share this document and one mechanism: `infered/auto` ($1.00/M output bid) and `infered/auto-budget` ($0.50/M output bid). Since 2026-11-27 **both discover their members** (owner directive, 16:42 EAT: "do the same for the auto model"): membership is whatever the live feed quotes inside the bid that carries an intelligence score, re-read every five minutes, and the served order is measured. `infered/auto` was owner-declared (`cx/gpt-6.2-sol` → `ali/qwen4-max` → `zai/glm-5.4`) from 2026-11-21 to 2026-11-27; before that it ranked a scored pool (commit `def6658`). The longer sections below that describe that eight-model roster, a `priority` sort, hourly refresh, or the exclusion of thin books describe the chain as it was — the mechanism notes they sit in (staleness, quota health, the bid on every attempt, cache-aware pricing) still hold exactly.
+> Three market chains share this document and one mechanism: `infered/auto` ($1.00/M output bid), `infered/auto-budget` ($0.50/M output bid), and `infered/auto-plus` ($1.50/M output bid, owner 2026-12-03). Since 2026-11-27 **the first two discover their members** (owner directive, 16:42 EAT: "do the same for the auto model"): membership is whatever the live feed quotes inside the bid that carries an intelligence score, re-read every five minutes, and the served order is measured. `auto-plus` is the same product with a higher ceiling. `infered/auto` was owner-declared (`cx/gpt-6.2-sol` → `ali/qwen4-max` → `zai/glm-5.4`) from 2026-11-21 to 2026-11-27; before that it ranked a scored pool (commit `def6658`). The longer sections below that describe that eight-model roster, a `priority` sort, hourly refresh, or the exclusion of thin books describe the chain as it was — the mechanism notes they sit in (staleness, quota health, the bid on every attempt, cache-aware pricing) still hold exactly.
 
 The `infered/` prefix is a namespace, not part of the product: a request naming `auto` resolves to this same chain. Every alias that omits the prefix (`auto`, `glm-budget`, `astra-budget`, `solterra`, …) is canonicalised to its `infered/` form before routing, so a client cannot silently land on the default cascade by leaving the prefix off. Raw model ids and unknown names keep their existing path — an unknown name still resolves to the default `infered/glm-budget` chain.
 
@@ -18,6 +18,18 @@ The second market chain, built for "the highest intelligence per dollar under $0
 | Refresh | every 5 minutes | every 5 minutes |
 | D1 rows | `auto`, `auto-quota` | `auto-budget`, `auto-budget-quota` |
 | Inspect | `GET /v1/auto` | `GET /v1/auto-budget` |
+
+## `infered/auto-plus` (2026-12-03)
+
+The third market chain: the same discovery, under **$1.50/M output** (owner: "a higher auto tier for offers below $1.5"). It is not a new router. `src/router/chains.js` adds one row; the snapshot, ranking, bid header, and inspect endpoint are the ones `auto` already uses.
+
+| | `infered/auto` | `infered/auto-plus` |
+|---|---|---|
+| Output bid | $1.00/M | $1.50/M, hard, an ask exactly at $1.50 is inside |
+| D1 rows | `auto`, `auto-quota` | `auto-plus`, `auto-plus-quota` |
+| Inspect | `GET /v1/auto` | `GET /v1/auto-plus` |
+
+A model priced between $1.00 and $1.50 can enter `auto-plus` and stays out of `auto`. Argon stays out. There is no chain fallback: a fallback could serve above $1.50.
 
 **Who gets in.** A feed entry is a candidate when it has a book, its output is text, its family has an intelligence score, and the owner has not excluded that family. `ag/gemini-4-argon` stays out (owner directive 2026-11-11). Image models and the feed's unpriced canonical ids are skipped. A model quoted inside the bid with **no score is not a candidate and not an exclusion**: it is listed under `unscored`, cheapest first, because the only thing keeping it out is a missing number. No score is invented — the one exception is the declared version prior below, which is marked `version-prior` in the payload and never masquerades as a measurement.
 

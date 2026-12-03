@@ -120,7 +120,7 @@ export const SOLTERRA_CHAIN = [
 // The product list, and the single source of truth for what a model name
 // means: the router recognises a request by lookup here, never by string
 // comparison. Eight products — six ordered budget cascades (2026-11-09) and
-// the two market chains, which list membership only. Every other name a
+// the three market chains, which list membership only. Every other name a
 // client sends reroutes to the default budget chain.
 export const CASCADE_CHAINS = TABLE({
   "infered/glm-budget": GLM_BUDGET_FALLBACK_CHAIN,
@@ -137,7 +137,10 @@ export const CASCADE_CHAINS = TABLE({
   // A discovered chain (owner directive 2026-11-25): no list. The entry
   // exists so the NAME resolves to this product; its candidates are whatever
   // the live market offers inside its parameters, read from its snapshot.
-  "infered/auto-budget": []
+  "infered/auto-budget": [],
+  // A discovered chain (owner directive 2026-12-03): no list, under its own
+  // $1.50 bid. Same product shape as auto; the ceiling is the only difference.
+  "infered/auto-plus": []
 });
 
 // Default requested model — also where UNRECOGNIZED names land (typos like

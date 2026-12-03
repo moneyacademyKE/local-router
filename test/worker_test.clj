@@ -68,7 +68,8 @@
                   hasSolterra: modelsJson.data.some(m => m.id === 'infered/solterra'),
                   hasAuto: modelsJson.data.some(m => m.id === 'infered/auto'),
                   hasAutoBudget: modelsJson.data.some(m => m.id === 'infered/auto-budget'),
-                  onlyProducts: modelsJson.data.every(m => ['infered/glm-budget', 'infered/astra-budget', 'infered/astra-terra', 'infered/terra-kimi', 'infered/kimi-glm', 'infered/solterra', 'infered/auto', 'infered/auto-budget'].includes(m.id)),
+                  hasAutoPlus: modelsJson.data.some(m => m.id === 'infered/auto-plus'),
+                  onlyProducts: modelsJson.data.every(m => ['infered/glm-budget', 'infered/astra-budget', 'infered/astra-terra', 'infered/terra-kimi', 'infered/kimi-glm', 'infered/solterra', 'infered/auto', 'infered/auto-budget', 'infered/auto-plus'].includes(m.id)),
                   metricsQuotesCount: metricsJson.quotes.length,
                   chatSuccess: chatRes.status === 200,
                   selectedModel: selectedModel,
@@ -76,7 +77,7 @@
                   chatContent: chatJson.choices[0].message.content.length > 0
                 }));")]
       (is (= "healthy" (:healthStatus res)))
-      (is (= 8 (:modelsCount res)) "all eight chain products are listed")
+      (is (= 9 (:modelsCount res)) "all nine chain products are listed")
     (is (= "local" (:build res))
         "the models listing states which build is answering, so a deploy gate can require this build's sha (2026-11-29 race)")
       (is (:hasGlmBudget res))
@@ -87,6 +88,7 @@
       (is (:hasSolterra res))
       (is (:hasAuto res))
       (is (:hasAutoBudget res))
+      (is (:hasAutoPlus res))
       (is (:onlyProducts res) "no policy aliases, no raw models in the listing")
       (is (> (:metricsQuotesCount res) 0))
       (is (:chatSuccess res))

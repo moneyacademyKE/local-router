@@ -10,7 +10,8 @@
  * measured, not declared — valueScore = intelligence x reliability x speed /
  * effectiveBlended (see ./health.js). The chains differ only in the bid:
  *   infered/auto         — $1.00/M output ceiling (owner 2026-11-18).
- *   infered/auto-budget  — $0.50/M output ceiling (owner 2026-11-25). */
+ *   infered/auto-budget  — $0.50/M output ceiling (owner 2026-11-25).
+ *   infered/auto-plus    — $1.50/M output ceiling (owner 2026-12-03). */
 
 // ---- infered/auto ----------------------------------------------------------
 
@@ -48,6 +49,14 @@ export const AUTO_BUDGET_MODEL = "infered/auto-budget";
 // and the owner named this ceiling explicitly. An ask exactly at $0.50 is
 // inside it — the same on-the-ceiling rule the $1.00 bid follows.
 export const AUTO_BUDGET_OUTPUT_BID = 0.5;
+
+// ---- infered/auto-plus -----------------------------------------------------
+
+export const AUTO_PLUS_MODEL = "infered/auto-plus";
+// "offers below $1.5" (owner directive 2026-12-03). Same discovery as the
+// other two market chains; the bid is the only difference. An ask exactly at
+// $1.50 is inside it — the same on-the-ceiling rule the $1.00 bid follows.
+export const AUTO_PLUS_OUTPUT_BID = 1.5;
 // Intelligence scores live in ./intelligence.js: a published index read
 // live, with the scores this repo recorded on 2026-11-10/11 behind it. A model
 // on neither is NOT a candidate — an intelligence-per-dollar search cannot
@@ -82,6 +91,12 @@ export const MARKET_CHAINS = TABLE({
     bid: AUTO_BUDGET_OUTPUT_BID, order: "value",
     orderSource: "measured-value", noun: "candidate",
     // No `members`: the chain's candidates are discovered on every snapshot.
+    discover: true, ttlMs: MARKET_READ_TTL_MS, exclude: OWNER_EXCLUDED_FAMILIES
+  },
+  [AUTO_PLUS_MODEL]: {
+    model: AUTO_PLUS_MODEL, rowId: "auto-plus", quotaRowId: "auto-plus-quota",
+    bid: AUTO_PLUS_OUTPUT_BID, order: "value",
+    orderSource: "measured-value", noun: "candidate",
     discover: true, ttlMs: MARKET_READ_TTL_MS, exclude: OWNER_EXCLUDED_FAMILIES
   }
 });
