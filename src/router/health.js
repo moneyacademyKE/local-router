@@ -16,6 +16,8 @@
  * Attempts are facts; the ranking is derived from them.
  */
 
+import { aggregateVendors, vendorOf } from "./vendor.js";
+
 export const HEALTH_WINDOW_HOURS = 24;
 // Laplace pseudo-observations: an unproven model is pulled toward the fleet's
 // own success rate instead of being judged on one lucky or one unlucky attempt.
@@ -144,9 +146,14 @@ export async function aggregateHealth(db, now = Date.now()) {
   }
   const fastest = Object.values(models)
     .map(m => m.avgMs).filter(v => Number.isFinite(v) && v > 0);
+  // Vendor health comes from the same rows the model health above reads, but
+  // over the ledger's full retention: a dead relay goes quiet, and a quiet
+  // relay must not read as untried (see vendor.js).
+  const vendors = await aggregateVendors(db);
   return {
     windowHours: HEALTH_WINDOW_HOURS,
     computedAt: now,
+    vendors,
     fleet: {
       ok, fail,
       rate: ok + fail > 0 ? round(ok / (ok + fail)) : null,
@@ -213,6 +220,7 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
   const models = Array.isArray(snapshot?.models) ? snapshot.models : [];
   if (!models.length) return snapshot;
   const fleetRate = Number.isFinite(health?.fleet?.rate) ? health.fleet.rate : null;
+  const vendorStats = health?.vendors && typeof health.vendors === "object" ? health.vendors : {};
   // Cooldown is judged against the aggregation instant, not wall-clock now:
   // the payload is cached for up to HEALTH_FRESH_MS, and a cached verdict must
   // stay reproducible for whoever reads it.
@@ -242,15 +250,31 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
     const cooling = Boolean(h) && Number.isFinite(h.lastFailAt) &&
       !(Number.isFinite(h.lastOkAt) && h.lastOkAt > h.lastFailAt) &&
       ref - h.lastFailAt < HEALTH_COOLDOWN_MS;
+    // Vendor health (owner directive 2026-12-04): the relay behind a model
+    // can refuse everything it carries, and the model's own ledger cannot
+    // see that — each of its models looks merely untested. A member whose
+    // vendor is measured unreliable is demoted, unless the member itself is
+    // disproven: that is the stronger verdict and it stands.
+    const vendor = vendorOf(m.modelId);
+    const vs = vendor ? vendorStats[vendor] : null;
+    const vTier = vs?.tier || null;
+    const ownTier = attempts === 0 ? "unproven"
+      : cooling ? "cooling"
+        : ok > 0 ? (thin ? "thin" : "proven")
+          : (attempts >= HEALTH_MIN_ATTEMPTS ? "disproven" : "unproven");
+    // A member that answers at least half of its own attempts, on enough
+    // attempts to be a verdict, keeps its own tier: one good model must not
+    // be exiled because its relay's OTHER models are dead.
+    const ownStrong = attempts >= HEALTH_MIN_ATTEMPTS && reliability >= 0.5;
+    const valueTier = ownTier === "disproven" ? "disproven"
+      : vTier === "unreliable" && !ownStrong ? "unreliable" : ownTier;
     return { ...m, thinBook: thin, reliability: round(reliability), speed: round(speed),
       valueScore: score === null ? null : round((score * reliability * speed) / cost),
-      measuredAttempts: attempts, cooling,
-      valueTier: attempts === 0 ? "unproven"
-        : cooling ? "cooling"
-          : ok > 0 ? (thin ? "thin" : "proven")
-            : (attempts >= HEALTH_MIN_ATTEMPTS ? "disproven" : "unproven") };
+      measuredAttempts: attempts, cooling, valueTier,
+      ...(vendor ? { vendor, vendorTier: vTier,
+        vendorAttempts: vs?.attempts ?? null, vendorRate: vs?.rate ?? null } : {}) };
   });
-  const tierRank = { proven: 0, thin: 1, unproven: 2, cooling: 3, disproven: 4 };
+  const tierRank = { proven: 0, thin: 1, unproven: 2, cooling: 3, unreliable: 4, disproven: 5 };
   if (reorder) {
     ranked.sort((a, b) => tierRank[a.valueTier] - tierRank[b.valueTier] ||
       (b.valueScore ?? -1) - (a.valueScore ?? -1) ||

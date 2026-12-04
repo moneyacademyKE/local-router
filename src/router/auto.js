@@ -352,6 +352,11 @@ export function chainDiagnostics(snapshot, chain = MARKET_CHAINS[AUTO_MODEL]) {
     : null;
   const cooling = models.filter(m => m.valueTier === "cooling").map(m => m.modelId);
   const thin = models.filter(m => m.thinBook === true).map(m => m.modelId);
+  // Vendor demotions (owner directive 2026-12-04): the members whose relay
+  // is measured dead, and the relays responsible. Named so the head of the
+  // chain can be explained without a SQL session.
+  const vendorDemoted = models.filter(m => m.valueTier === "unreliable");
+  const deadVendors = [...new Set(vendorDemoted.map(m => m.vendor).filter(Boolean))];
   const gates = Object.entries(gateCounts)
     .map(([reason, n]) => `${n} ${reason}`).join(", ");
   const warnings = [];
@@ -366,6 +371,10 @@ export function chainDiagnostics(snapshot, chain = MARKET_CHAINS[AUTO_MODEL]) {
   }
   if (cooling.length) warnings.push(`cooling after a recent failure: ${cooling.join(", ")}`);
   if (thin.length) warnings.push(`thin book, one in-cap seller: ${thin.join(", ")}`);
+  if (vendorDemoted.length) {
+    warnings.push(`${vendorDemoted.length} members demoted: their vendor is measured unreliable ` +
+      `(${deadVendors.join(", ")})`);
+  }
   // A member that the gates dropped is the owner's business, not a silent
   // omission: name it, and name why, in the same sentence. (A declared chain
   // only: a discovered chain has no list for a model to be absent from.)
@@ -387,6 +396,7 @@ export function chainDiagnostics(snapshot, chain = MARKET_CHAINS[AUTO_MODEL]) {
   if (unlock) warnings.push(`raise the output bid to ${unlock.ask} to admit ${unlock.modelId}`);
   const head = models[0] || null;
   return { bid, chainDepth: models.length, gateCounts, thinBook: thin, cooling,
+    vendorDemotions: { members: vendorDemoted.map(m => m.modelId), vendors: deadVendors },
     // Who decided this sequence. A declared chain says so; a value chain
     // says the order was measured. Said explicitly so a report never has to
     // infer whether an order was bought, declared, or found.
