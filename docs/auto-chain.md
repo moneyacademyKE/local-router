@@ -57,6 +57,10 @@ The relay's window is the ledger's **whole seven-day retention**, not the model'
 
 Measured on the local door after the change: 100 of `auto`'s 144 members demoted across 14 dead relays (`alicn`, `cmc`, `mimotp`, `mimo`, `ocg`, `tctp`, `oai`, `cc`, `mv`, `cbcn`, `alitp`, `mmcn`, `ag`, `kiro`); `kiro/claude-sonnet-5.5` moved from 4th to 109th. Every member carries `vendor`, `vendorTier`, `vendorAttempts` and `vendorRate`, and `diagnostics.vendorDemotions` names the demoted members and the relays responsible.
 
+**The verdict is per deployment, because the evidence is.** Each door has its own ledger and its own account, and the same relay can be healthy on one and dead on the other: `cb` is 78.6% on the local door (1969 of 2505) and 1.4% on the cloud account (2 of 139), whose dashboard refuses those models. The cloud demoted 128 of its 142 members across 19 relays, and its head is `grok/grok-4.7` — the one relay that answers there. A relay that starts answering loses the demotion on its own; no list is edited.
+
+**One deployment note.** The deploy busts the cached rows by setting `hour = 0`, but the health row is stale-checked by the `computedAt` stamp *inside* its payload, so zeroing its hour leaves the old payload in place — including one written by the previous build, before the vendor fields existed. The deploy now **deletes** the health row so the next request re-aggregates with the running build's code. The symptom was a cloud door that served the new code with the old health: the demotions were computed but not applied.
+
 ## Try order vs. capability score
 
 The try order is separate data from the score. It exists because upstream capacity, not capability, decides what actually answers: on 2026-11-17 the 51-57 score members either stalled about 30 seconds or answered `503 all offers exhausted or in cooldown`, while `grok/grok-4.7` answered in about 3 seconds — leading with the higher-scoring members only burned two upstream calls per request before landing on Grok anyway. `priority` therefore leads the sort, while `score` keeps meaning what it says and still rides on every `/v1/auto` member.
