@@ -88,6 +88,13 @@ done
 }
 
 echo "== 4/5  bust the auto snapshot cache (rows: ${ROWS}) =="
+# The health row is DELETED, not zeroed: its freshness is judged by the
+# computedAt stamp inside the payload, not by the hour column, so setting
+# hour = 0 leaves a cached payload (possibly written by the previous
+# version, before a new field existed) in place until it expires. Deleting
+# it forces the next request to re-aggregate with this build's code.
+wrangler d1 execute "$DB_NAME" --remote --command \
+  "DELETE FROM auto_chain_snapshot WHERE id = 'auto-health';"
 wrangler d1 execute "$DB_NAME" --remote --command \
   "UPDATE auto_chain_snapshot SET hour = 0 WHERE id IN (${ROWS});"
 
