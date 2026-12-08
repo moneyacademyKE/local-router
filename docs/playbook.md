@@ -104,6 +104,14 @@ client records what was actually charged instead of its own table estimate —
 before this, OpenCrabs booked $2.06/M for traffic the router billed at
 $0.012/M (live 2026-12-08).
 
+### Health alert
+`bb scripts/alert-check.bb` prints nothing when both doors are healthy and one
+line per breach otherwise (unserved rate ≥ 25% over ≥ 10 calls in 30 min, or
+≥ 5 session-breaker refusals). Exit is always 0; the cron job
+`router-health-alert` keys on output, so a healthy tick costs nothing.
+`ALERT_FIXTURE="local:40:18:0;cloud:30:1:9"` exercises the breach path without
+touching a real door; `ALERT_DEBUG=1` prints the raw per-door numbers to stderr.
+
 ## 6. D1 Schema (migrations/)
 The D1 schema is reproducible from the repo. `routing_decisions` + `session_pins`
 from `0001_init.sql` (byte-matched to the live database `infered-routing`,
