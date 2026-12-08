@@ -39,7 +39,9 @@ import { repairBodyFor } from "./repair.js";
 
 const DEFAULT_TIMEOUT_MS = 25000;
 export const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 15000;
-export const DEFAULT_PRE_COMMIT_BUDGET_MS = 30000;
+// 60s: the per-attempt clamp (min(p90, remaining)) gives the fallback only
+// what's left — at 30s it got 5s after a 25s primary (live 2026-12-08, owner ok).
+export const DEFAULT_PRE_COMMIT_BUDGET_MS = 60000;
 // 401/403/404 are account- or model-level refusals: every node answers the same
 // 4xx, so chasing them is dead time. 400 is NOT — this gateway serves model-scoped
 // argument errors through it, so a 400 poisons that model for this request only.
@@ -193,9 +195,7 @@ export function executeStreamingWithSplice({
   let budgetCut = false;
   let nonRetryableOpen = false;
   // Model-level refusal poisoning: a 4xx open (403 model_disabled) is an
-  // ACCOUNT-level verdict, so every node of that model refuses identically —
-  // skip the model, keep the chain alive (live 2026-11-09: a disabled head
-  // model 503'd the request instead of cascading to the next chain member).
+  // ACCOUNT-level verdict — skip the model, keep the chain alive (2026-11-09).
   const refusedModels = new Set();
   let contentSeen = false;
   let doneSeen = false;

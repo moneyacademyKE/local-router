@@ -115,7 +115,7 @@ touching a real door; `ALERT_DEBUG=1` prints the raw per-door numbers to stderr.
 ### Per-model timeouts
 One 25s ceiling for every model is wrong in both directions: a member that
 usually answers in 4s holds the ladder for 25s when it is dead (the chain's
-pre-commit budget is 30s), and a member whose working calls take 20s gets cut
+pre-commit budget is 60s), and a member whose working calls take 20s gets cut
 on its slow tail. `src/router/timeout.js` derives each attempt's ceiling from
 that model's own **p90 of successful attempts** (failed attempts are excluded —
 a timeout's latency measures the timeout), padded 1.5x, floored at 8s and never

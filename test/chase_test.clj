@@ -205,3 +205,11 @@
           "wall clock stays near the 300ms budget on the JSON path too, not two full 25s timeouts")
       (is (:budgetCut res) "the failure names the budget so the ledger can tell it from a dry book")
       (is (= 504 (:status res)) "a budget cut is a gateway timeout, not a capacity verdict"))))
+
+(deftest test-default-budget-covers-two-full-attempts
+  (testing "The DEFAULT budget must admit a primary AND a fallback at their full p90 caps"
+    (let [res (run-node-eval
+               "import { DEFAULT_PRE_COMMIT_BUDGET_MS } from './src/router/stream.js';
+                console.log(JSON.stringify({ budget: DEFAULT_PRE_COMMIT_BUDGET_MS }));")]
+      (is (= 60000 (:budget res))
+          "30s left the fallback 5s after a 25s primary — structurally dead on real prompts (live 2026-12-08). 60s = 25s + 25s + slack."))))
