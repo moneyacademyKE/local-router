@@ -135,7 +135,15 @@ export async function aggregateHealth(db, now = Date.now()) {
     const label = c.status === null || c.status === undefined ? "network" : String(c.status);
     fleetClasses[label] = (fleetClasses[label] || 0) + (Number(c.n) || 0);
     const m = models[c.model];
-    if (m) m.statusCounts[label] = Number(c.n) || 0;
+    if (m) {
+      m.statusCounts[label] = Number(c.n) || 0;
+      // 403 is this gateway's account/model refusal (the code treats it as a
+      // model-scoped, non-retryable open): every node of that model answers it
+      // identically, so retrying burns an attempt per request for nothing.
+      // Counted per door, because each door has its own ledger and its own
+      // dashboard — cb is 78.6% locally and 1.4% on the cloud account.
+      if (label === "403") m.refused = Number(c.n) || 0;
+    }
   }
   // Newest attempts per model (id order — ts is second-granular, id is not).
   const tail = await db.prepare(
@@ -284,16 +292,23 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
     // attempts to be a verdict, keeps its own tier: one good model must not
     // be exiled because its relay's OTHER models are dead.
     const ownStrong = attempts >= HEALTH_MIN_ATTEMPTS && reliability >= 0.5;
-    const valueTier = ownTier === "disproven" ? "disproven"
-      : vTier === "unreliable" && !ownStrong ? "unreliable" : ownTier;
+    // Account-refused: two or more 403s in the window and not a single answer.
+    // A model that answers once loses the mark immediately, so the door heals
+    // itself without a manual list — and because the evidence is that door's
+    // own ledger, a refusal on the cloud account never demotes a model locally.
+    const accountRefused = Number(h?.refused) >= 2 && ok === 0;
+    const valueTier = accountRefused ? "refused"
+      : ownTier === "disproven" ? "disproven"
+        : vTier === "unreliable" && !ownStrong ? "unreliable" : ownTier;
     return { ...m, thinBook: thin, reliability: round(reliability), speed: round(speed),
       valueScore: score === null ? null : round((score * reliability * speed) / cost),
       measuredAttempts: attempts, cooling, valueTier,
+      accountRefused, refusedCount: Number(h?.refused) || 0,
       p90Ms: Number.isFinite(h?.p90Ms) ? h.p90Ms : null,
       ...(vendor ? { vendor, vendorTier: vTier,
         vendorAttempts: vs?.attempts ?? null, vendorRate: vs?.rate ?? null } : {}) };
   });
-  const tierRank = { proven: 0, thin: 1, unproven: 2, cooling: 3, unreliable: 4, disproven: 5 };
+  const tierRank = { proven: 0, thin: 1, unproven: 2, cooling: 3, unreliable: 4, disproven: 5, refused: 6 };
   if (reorder) {
     ranked.sort((a, b) => tierRank[a.valueTier] - tierRank[b.valueTier] ||
       (b.valueScore ?? -1) - (a.valueScore ?? -1) ||
@@ -301,8 +316,16 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
       (a.effectiveBlended ?? 0) - (b.effectiveBlended ?? 0) ||
       String(a.modelId).localeCompare(String(b.modelId)));
   }
+  // A refused member is SKIPPED, not merely demoted: its whole node list
+  // answers the same 403, so attempting it spends an attempt and buys nothing.
+  // Skipping never empties a chain — if every member is refused, they all stay
+  // and the request fails with the real reason rather than "no candidates".
+  const usable = ranked.filter(m => !m.accountRefused);
+  const served = usable.length ? usable : ranked;
   return { ...snapshot, health: { windowHours: health?.windowHours ?? null,
     fleetRate, fastestMs: health?.fleet?.fastestMs ?? null,
     computedAt: health?.computedAt ?? null, cooldownMs: HEALTH_COOLDOWN_MS,
-    failureClasses: health?.fleet?.failureClasses ?? null }, models: ranked };
+    failureClasses: health?.fleet?.failureClasses ?? null,
+    refused: ranked.filter(m => m.accountRefused).map(m => ({ modelId: m.modelId, refusals: m.refusedCount })) },
+    models: served };
 }

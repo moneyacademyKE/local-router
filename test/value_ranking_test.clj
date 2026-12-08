@@ -8,6 +8,48 @@
     (if (zero? exit) (json/parse-string out true)
         (throw (ex-info (str "Node eval error: " err) {:out out})))))
 
+(deftest account-refused-models-are-skipped-and-named
+  ;; Two 403s and zero successes means this door's account refuses the model.
+  ;; It must leave the served chain (every node answers the same 403) and be
+  ;; named in diagnostics. One success clears the mark immediately.
+  (let [res (run-node-eval
+             "import { applyValueRanking } from './src/router/health.js';
+              const snapshot = {models: [
+                {modelId: 'cb/refused-here', score: 60, effectiveBlended: 0.2},
+                {modelId: 'cb/works', score: 40, effectiveBlended: 0.3},
+                {modelId: 'cb/once', score: 30, effectiveBlended: 0.4}
+              ]};
+              const health = {windowHours: 24, computedAt: 1,
+                fleet: {ok: 10, fail: 5, rate: 0.667, fastestMs: 4000},
+                models: {
+                  'cb/refused-here': {ok: 0, fail: 5, rate: 0, refused: 5, avgMs: null},
+                  'cb/works': {ok: 9, fail: 1, rate: 0.9, refused: 0, avgMs: 4000},
+                  'cb/once': {ok: 1, fail: 4, rate: 0.2, refused: 3, avgMs: 5000}
+                }};
+              const out = applyValueRanking(snapshot, health);
+              console.log(JSON.stringify({
+                order: out.models.map(m => m.modelId),
+                refused: out.health.refused,
+                tiers: out.models.map(m => [m.modelId, m.valueTier])
+              }));")]
+    (is (= ["cb/works" "cb/once"] (:order res)) "the refused model leaves the served chain")
+    (is (= "cb/refused-here" (:modelId (first (:refused res)))))
+    (is (= 5 (:refusals (first (:refused res)))))
+    (is (some #(= ["cb/once" "proven"] %) (:tiers res)) "one success clears the refusal")))
+
+(deftest a-fully-refused-chain-is-not-emptied
+  ;; Skipping must never produce a chain with no members: if everything is
+  ;; refused, the members stay and the request fails with the real reason.
+  (let [res (run-node-eval
+             "import { applyValueRanking } from './src/router/health.js';
+              const snapshot = {models: [{modelId: 'cb/only', score: 50, effectiveBlended: 0.2}]};
+              const health = {windowHours: 24, computedAt: 1,
+                fleet: {ok: 0, fail: 6, rate: 0, fastestMs: null},
+                models: {'cb/only': {ok: 0, fail: 6, rate: 0, refused: 6, avgMs: null}}};
+              const out = applyValueRanking(snapshot, health);
+              console.log(JSON.stringify({served: out.models.map(m => m.modelId), tier: out.models[0].valueTier}));")]
+    (is (= ["cb/only"] (:served res)) "a fully refused chain is served anyway")
+    (is (= "refused" (:tier res)))))
 (deftest value-orders-by-intelligence-reliability-speed-and-cost
   ;; Fleet: 180 ok / 40 fail (rate 0.818), fastest measured member 3000ms.
   ;; X: score 60, $0.60/M, 90 ok / 10 fail, 10s  -> reliability 0.893, speed 0.3
