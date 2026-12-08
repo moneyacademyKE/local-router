@@ -9,9 +9,38 @@ const SESSION_AFFINITY_TTL_MS = 1000 * 60 * 15; // 15 minutes for conversational
 export function createCacheStore() {
   return {
     responseCache: new Map(), // key -> { response, expiresAt }
-    sessionAffinity: new Map() // sessionId -> { providerId, modelId, expiresAt }
+    sessionAffinity: new Map(), // sessionId -> { providerId, modelId, expiresAt }
+    // Session circuit breaker L1 (breaker.js). No expiry of its own: the
+    // breaker's verdict is time-based on trippedUntil, and the entry is
+    // deleted outright on a success. Bounded like sessionAffinity.
+    breakers: new Map() // sessionId -> { consecutiveFailures, trips, trippedUntil }
   };
 }
+
+/**
+ * L1 breaker state. Small, bounded, and deliberately not TTL'd: the breaker
+ * decides freshness from trippedUntil, and a success deletes the entry.
+ */
+export function getBreakerEntry(store, sessionId) {
+  if (!sessionId) return null;
+  const entry = store?.breakers?.get(sessionId);
+  return entry ? { ...entry } : null;
+}
+
+export function setBreakerEntry(store, sessionId, state) {
+  if (!sessionId || !store?.breakers) return;
+  if (store.breakers.size > 1000) {
+    const oldestKey = store.breakers.keys().next().value;
+    store.breakers.delete(oldestKey);
+  }
+  store.breakers.set(sessionId, { ...state });
+}
+
+export function clearBreakerEntry(store, sessionId) {
+  if (!sessionId || !store?.breakers) return;
+  store.breakers.delete(sessionId);
+}
+
 
 /**
  * Computes a deterministic cache key for a request payload.

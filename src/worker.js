@@ -1,13 +1,15 @@
 /** Infered — dynamic virtual LLM router for the InferHub spot marketplace. */
 
-import { VIRTUAL_ALIASES, CASCADE_CHAINS, resolveStrongLink, canonicalModelName } from "./router/catalog.js";
+import { CASCADE_CHAINS, resolveStrongLink, canonicalModelName } from "./router/catalog.js";
 import { createPriceCache, updateSpotPrices, calculateSavingsPct, ingestInferHubModelsResponse, buildRatecard, getQuotesForModel, getMarketState } from "./router/pricing.js";
 import { createMetricsStore, getProviderStats, getUsageSummary } from "./router/metrics.js";
 import { createCacheStore, computeRequestKey, getCachedResponse, putCachedResponse } from "./router/cache.js";
 import { resolveSessionId, getSessionPin, recordSessionPin } from "./router/session.js";
+import { breakerGate, noteBreakerOutcome } from "./router/breaker.js";
 import { rankCandidates, DEFAULT_WEIGHTS, ROUTING_POLICIES } from "./router/pareto.js";
 import { executeWithFallback, executeWithChainFallback } from "./router/client.js";
 import { collectAnalytics, renderAnalyticsPage } from "./ui/analytics.js";
+import { modelsResponse } from "./ui/models.js";
 import { corsHeaders, jsonResponse, buildTelemetryHeaders, recordRoutingAnalytics, createStandaloneMockFetch } from "./router/telemetry.js";
 import { checkBodySize, validateChatBody, MAX_BODY_BYTES } from "./router/validate.js";
 import { getAutoSnapshot, runHeartbeat } from "./router/auto.js";
@@ -205,28 +207,7 @@ export default {
     }
 
     if (path === "/v1/models" && request.method === "GET") {
-      // Only declared chain products are listed. Unknown names still route to
-      // the default chain; raw catalog models remain requestable by ID.
-      const virtualModels = Object.keys(VIRTUAL_ALIASES).map(alias => ({
-        id: alias,
-        object: "model",
-        created: 1700000000,
-        owned_by: "infered-virtual",
-        permission: [],
-        root: alias,
-        parent: null
-      }));
-
-      return jsonResponse({
-        object: "list",
-        data: virtualModels,
-        // Which build is answering. The deploy gate compares this to the git
-        // sha the deploy script injects (wrangler --define), so a
-        // version-propagation race cannot pass a blind product-list check:
-        // identical products between builds let the OLD version rebuild the
-        // cache rows after a bust (2026-11-29). Local dev answers "local".
-        build: typeof BUILD_ID !== "undefined" ? BUILD_ID : "local"
-      });
+      return modelsResponse(); // ui/models.js: the products and the build marker
     }
 
     if (path === "/v1/metrics" && request.method === "GET") {
@@ -311,6 +292,15 @@ export default {
         const sessionId = resolveSessionId(request, requestBody);
         const sessionAffinity = await getSessionPin(cacheStore, sessionId, env);
 
+        // 1b. Session circuit breaker (breaker.js): a client that keeps
+        // retrying into a dead route is told to back off instead of being
+        // handed another 10-attempt ladder.
+        const breaker = await breakerGate({
+          store: cacheStore, env, ctx, sessionId, requestedModel,
+          budgetCap: maxFallbackPrice, requestStart
+        });
+        if (breaker.refusal) return breaker.refusal;
+
         // 2. Exact Deterministic Response Caching check
         const isDeterministic = !marketChain && (requestBody.temperature === 0 || request.headers.get("X-Infered-Cache") === "true") && !requestBody.stream;
         const cacheKey = isDeterministic ? computeRequestKey(requestBody) : null;
@@ -380,6 +370,7 @@ export default {
         });
 
         if (!result.success) {
+          noteBreakerOutcome({ store: cacheStore, env, ctx, sessionId, state: breaker.state, result });
           ctx.waitUntil(recordRoutingAnalytics(env, {
             ok: false,
             requestedModel,
@@ -405,6 +396,7 @@ export default {
         const responseBody = result.responseBody;
 
         recordSessionPin(cacheStore, env, ctx, sessionId, served.providerId, served.modelId);
+        noteBreakerOutcome({ store: cacheStore, env, ctx, sessionId, state: breaker.state, result });
 
         if (isDeterministic && cacheKey && responseBody) {
           putCachedResponse(cacheStore, cacheKey, responseBody);
