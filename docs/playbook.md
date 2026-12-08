@@ -112,6 +112,18 @@ line per breach otherwise (unserved rate ≥ 25% over ≥ 10 calls in 30 min, or
 `ALERT_FIXTURE="local:40:18:0;cloud:30:1:9"` exercises the breach path without
 touching a real door; `ALERT_DEBUG=1` prints the raw per-door numbers to stderr.
 
+### Per-model timeouts
+One 25s ceiling for every model is wrong in both directions: a member that
+usually answers in 4s holds the ladder for 25s when it is dead (the chain's
+pre-commit budget is 30s), and a member whose working calls take 20s gets cut
+on its slow tail. `src/router/timeout.js` derives each attempt's ceiling from
+that model's own **p90 of successful attempts** (failed attempts are excluded —
+a timeout's latency measures the timeout), padded 1.5x, floored at 8s and never
+above the request ceiling. Unmeasured members keep the default, so a model the
+ledger has never seen behaves exactly as before. Health carries the p90
+(`p90Ms`) onto each chain member; both the streaming and non-streaming paths
+read it.
+
 ## 6. D1 Schema (migrations/)
 The D1 schema is reproducible from the repo. `routing_decisions` + `session_pins`
 from `0001_init.sql` (byte-matched to the live database `infered-routing`,

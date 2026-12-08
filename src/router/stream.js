@@ -34,6 +34,7 @@ import { takeCompleteSseFrames, windowHasCompletionToken, jsonCompletionToSseStr
 import { createQuotaFrameGate } from "./quota.js";
 import { streamUsage, finalizeUsage, USAGE_NEEDLE } from "./usage.js";
 import { createUsageRelay } from "./usagecost.js";
+import { attemptTimeoutFor } from "./timeout.js";
 import { repairBodyFor } from "./repair.js";
 
 const DEFAULT_TIMEOUT_MS = 25000;
@@ -295,7 +296,10 @@ export function executeStreamingWithSplice({
         attemptsUsed++;
         // After the first commit the budget no longer applies — the client is
         // already reading content, and clamping there would cut a live answer.
-        const attemptTimeoutMs = firstCommitAt ? timeoutMs : Math.min(timeoutMs, remainingBudgetMs);
+        // The per-model ceiling comes from that model's own p90 (timeout.js):
+        // a member that usually answers in 4s must not hold the ladder for 25s.
+        const modelTimeoutMs = attemptTimeoutFor(candidate, timeoutMs);
+        const attemptTimeoutMs = firstCommitAt ? modelTimeoutMs : Math.min(modelTimeoutMs, remainingBudgetMs);
         const attemptFirstByteMs = Math.min(firstByteTimeoutMs, attemptTimeoutMs);
 
         // A 400 naming a field is a body verdict: repair once, then judge.

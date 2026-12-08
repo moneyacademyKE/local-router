@@ -107,6 +107,24 @@ export async function aggregateHealth(db, now = Date.now()) {
       statusCounts: {}, lastStatus: null, lastError: null, streak: 0
     };
   }
+  // p90 of SUCCESSFUL attempts per model: the input to per-attempt timeouts
+  // (timeout.js). A timeout's latency measures the timeout, not the model, so
+  // failed attempts are excluded. SQLite has no percentile function, so the
+  // rank of the 90th-percentile sample is selected directly.
+  const p90 = await db.prepare(
+    "SELECT model, latency_ms FROM (" +
+    "  SELECT model, latency_ms, " +
+    "    ROW_NUMBER() OVER (PARTITION BY model ORDER BY latency_ms) AS rn, " +
+    "    COUNT(*) OVER (PARTITION BY model) AS cnt " +
+    "  FROM routing_attempts " +
+    "  WHERE ok = 1 AND latency_ms IS NOT NULL AND ts >= datetime('now', ?1)" +
+    ") WHERE rn = max(1, CAST(cnt * 0.9 AS INTEGER))"
+  ).bind(window).all().catch(() => ({ results: [] }));
+  for (const r of p90?.results || []) {
+    const m = models[r.model];
+    if (m && Number.isFinite(r.latency_ms) && r.latency_ms > 0) m.p90Ms = r.latency_ms;
+  }
+
   // Failure classes per model: the same "fail" split by what actually happened.
   const classes = await db.prepare(
     "SELECT model, status, COUNT(*) AS n FROM routing_attempts " +
@@ -271,6 +289,7 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
     return { ...m, thinBook: thin, reliability: round(reliability), speed: round(speed),
       valueScore: score === null ? null : round((score * reliability * speed) / cost),
       measuredAttempts: attempts, cooling, valueTier,
+      p90Ms: Number.isFinite(h?.p90Ms) ? h.p90Ms : null,
       ...(vendor ? { vendor, vendorTier: vTier,
         vendorAttempts: vs?.attempts ?? null, vendorRate: vs?.rate ?? null } : {}) };
   });

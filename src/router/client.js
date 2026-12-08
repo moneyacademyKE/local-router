@@ -10,6 +10,7 @@ import { executeStreamingWithSplice, DEFAULT_FIRST_BYTE_TIMEOUT_MS, DEFAULT_PRE_
 import { classifyExhaustion } from "./exhaustion.js";
 import { isCodexCreditRefusal } from "./quota.js";
 import { repairBodyFor } from "./repair.js";
+import { attemptTimeoutFor } from "./timeout.js";
 
 const DEFAULT_TIMEOUT_MS = 25000;
 
@@ -186,7 +187,7 @@ export function executeWithFallback({
           apiKey,
           fetchFn,
           baseUrl,
-          timeoutMs: Math.min(timeoutMs, leftMs),
+          timeoutMs: Math.min(attemptTimeoutFor(candidate, timeoutMs), leftMs),
           requestSignal
         });
       };
