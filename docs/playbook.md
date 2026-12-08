@@ -93,6 +93,17 @@ bb scripts/d1-audit.bb
 bb scripts/d1-check.bb
 ```
 
+### Billed cost on the wire
+A client prices a served call from the **first** usage frame it sees, and most
+clients latch that frame and ignore later ones. The seller bills on the
+**last** frame, so the relay strips `usage` from inline frames and lets the
+trailing frame carry the billed number (`src/router/usagecost.js`). A stream
+that only ever inlines its usage gets a synthesized trailing frame at close,
+priced from the serving candidate's own quote. Result: an OpenAI-compatible
+client records what was actually charged instead of its own table estimate —
+before this, OpenCrabs booked $2.06/M for traffic the router billed at
+$0.012/M (live 2026-12-08).
+
 ## 6. D1 Schema (migrations/)
 The D1 schema is reproducible from the repo. `routing_decisions` + `session_pins`
 from `0001_init.sql` (byte-matched to the live database `infered-routing`,

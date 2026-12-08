@@ -33,6 +33,7 @@ import { classifyExhaustion } from "./exhaustion.js";
 import { takeCompleteSseFrames, windowHasCompletionToken, jsonCompletionToSseStream } from "./sse.js";
 import { createQuotaFrameGate } from "./quota.js";
 import { streamUsage, finalizeUsage, USAGE_NEEDLE } from "./usage.js";
+import { createUsageRelay } from "./usagecost.js";
 import { repairBodyFor } from "./repair.js";
 
 const DEFAULT_TIMEOUT_MS = 25000;
@@ -201,7 +202,7 @@ export function executeStreamingWithSplice({
   // Raw usage object from the completing candidate's usage frame — the only
   // place token truth lives on the wire (streaming: trailing frame; adapted
   // JSON: embedded in the chunk). Last writer is the candidate that answered.
-  let lastUsage = null;
+  const usageRelay = createUsageRelay();
   let settle;
   const commitGate = new Promise((resolve) => { settle = resolve; });
 
@@ -222,7 +223,7 @@ export function executeStreamingWithSplice({
     // Live at call time — usage frames arrive last, and the worker's flush
     // hook calls getMetrics() only after the body drains, so the capture is
     // final by then. A getter (not a snapshot) keeps splice-then-usage honest.
-    get usage() { return finalizeUsage(lastUsage, served); }
+    get usage() { return finalizeUsage(usageRelay.lastUsage, served); }
   });
 
   const writeChunk = async (chunk) => {
@@ -349,12 +350,7 @@ export function executeStreamingWithSplice({
               // shapes — trailing choices-empty frame, or usage embedded in
               // the adapted JSON chunk). JSON.parse guards against content
               // text that merely mentions the needle.
-              if (frame.startsWith("data:") && frame.indexOf(USAGE_NEEDLE) !== -1) {
-                try {
-                  const parsed = JSON.parse(frame.slice(5).trim());
-                  if (parsed && typeof parsed.usage === "object" && parsed.usage) lastUsage = parsed.usage;
-                } catch {}
-              }
+              const outFrame = usageRelay.frame(frame, candidate);
               const errorFrame = frame.includes(ERROR_NEEDLE);
               if (errorFrame && !contentSeen) {
                 heldErrorChunk = encoder.encode(frame);
@@ -365,7 +361,7 @@ export function executeStreamingWithSplice({
                 if (!contentSeen) { emptyDone = true; return "dead"; }
                 doneSeen = true;
               }
-              await writeChunk(encoder.encode(frame));
+              await writeChunk(encoder.encode(outFrame));
               if (errorFrame) return "poisoned";
               if (doneSeen) return "finished";
             }
@@ -405,6 +401,8 @@ export function executeStreamingWithSplice({
             reportFailure(requestSignal && requestSignal.aborted ? "client_disconnected" : "upstream_stream_died");
             return;
           }
+          const tail = usageRelay.tail(candidate);
+          if (tail) await writeChunk(encoder.encode(tail));
           if (!doneSeen) {
             bumpUsage("doneSynthesized");
             await writeChunk(encoder.encode(DONE_FRAME));
@@ -418,8 +416,8 @@ export function executeStreamingWithSplice({
             ttftMs: firstCommitAt ? firstCommitAt - startedAt : null,
             success: true
           });
-          if (lastUsage) {
-            const u = finalizeUsage(lastUsage, candidate);
+          if (usageRelay.lastUsage) {
+            const u = finalizeUsage(usageRelay.lastUsage, candidate);
             recordUsage(metricsStore, {
               modelId: candidate.modelId, providerId: candidate.providerId,
               promptTokens: u.promptTokens || 0, completionTokens: u.completionTokens || 0,
