@@ -250,9 +250,9 @@
                 afterCooldownTiers: cooled.models.map(m => m.valueTier),
                 afterCooldownOrder: cooled.models.map(m => m.modelId)
               }));")]
-    (is (= ["b/steady" "c/untested" "a/just-broke"] (:order res))
-        "a member that failed 60s ago drops behind a steady peer and an untested one")
-    (is (= ["proven" "unproven" "cooling"] (:tiers res)))
+    (is (= ["b/steady" "a/just-broke" "c/untested"] (:order res))
+        "a 91%-reliable member that failed 60s ago drops behind its steady peer but keeps its place ahead of a never-tried one: its value is measured, the untested member's is not")
+    (is (= ["proven" "cooling" "unproven"] (:tiers res)))
     (is (pos? (:brokeValue res))
         "cooling is an ordering decision, not a rewrite of the measured value")
     (is (true? (:coolingFlag res)))
@@ -324,5 +324,65 @@
         "an annotated member still says how slow it is: 2000/8000 = 0.25 speed, reliability (40+10*0.9)/54 = 0.907")
     (is (nil? (get-in res [:slow :valueScore]))
         "a declared member has no intelligence score, so valueScore is null (unknown), never 0 (worthless)")
-    (is (= "cooling" (get-in res [:dead :valueTier]))
-        "a member that failed most recently is still labelled cooling where the owner put it")))
+    (is (= "disproven" (get-in res [:dead :valueTier]))
+        "20 attempts with no answer carries the strongest verdict, clock or no clock — and it is annotated where the owner put it")))
+
+(deftest a-failure-streak-outlives-the-cooldown-clock
+  ;; Measured 2026-12-10: cb/glm-5.3-flash (9 ok / 58 fail) and
+  ;; zai/glm-5.3-flash (8 ok / 58 fail) sat 3rd and 4th of 158 members,
+  ;; ahead of a live leader, because `cooling` expired 15 minutes after their
+  ;; last failure. A dead member goes quiet BECAUSE the chain stops reaching
+  ;; it, so quiet must not read as healthy. The streak is the measurement that
+  ;; survives the clock; the evidence floor (HEALTH_MIN_ATTEMPTS) still gates
+  ;; the stronger verdict, so one old failure on a strong record stays history.
+  (let [ref 1700000600000
+        three-hours-ago (- ref (* 3 60 60 1000))
+        four-hours-ago (- ref (* 4 60 60 1000))
+        res (run-node-eval
+             (str "import { applyValueRanking } from './src/router/health.js';
+              const ref = " ref ";
+              const old = ref - 3 * 60 * 60 * 1000;
+              const older = ref - 4 * 60 * 60 * 1000;
+              const snapshot = {models: [
+                {modelId: 'a/weak-and-failing', score: 28, effectiveBlended: 0.19},
+                {modelId: 'b/strong-one-old-failure', score: 40, effectiveBlended: 0.4},
+                {modelId: 'c/strong-but-streaking', score: 40, effectiveBlended: 0.4},
+                {modelId: 'd/cleared-by-a-success', score: 40, effectiveBlended: 0.4}
+              ]};
+              const health = {windowHours: 24, computedAt: ref,
+                fleet: {ok: 90, fail: 10, rate: 0.9, fastestMs: 6000},
+                models: {
+                  'a/weak-and-failing': {ok: 9, fail: 58, avgMs: 14000, lastOkAt: older, lastFailAt: old, streak: 1},
+                  'b/strong-one-old-failure': {ok: 50, fail: 5, avgMs: 6000, lastOkAt: older, lastFailAt: old, streak: 1},
+                  'c/strong-but-streaking': {ok: 50, fail: 5, avgMs: 6000, lastOkAt: older, lastFailAt: old, streak: 3},
+                  'd/cleared-by-a-success': {ok: 50, fail: 5, avgMs: 6000, lastOkAt: old, lastFailAt: older, streak: 0}
+                }};
+              const ranked = applyValueRanking(snapshot, health);
+              const pick = id => ranked.models.filter(m => m.modelId === id)[0];
+              console.log(JSON.stringify({
+                order: ranked.models.map(m => m.modelId),
+                tiers: ranked.models.map(m => [m.modelId, m.valueTier]),
+                weak: pick('a/weak-and-failing'),
+                oneOld: pick('b/strong-one-old-failure'),
+                streaking: pick('c/strong-but-streaking'),
+                cleared: pick('d/cleared-by-a-success')
+              }));"))
+        tier (fn [id] (second (first (filter #(= id (first %)) (:tiers res)))))]
+    (is (= "stalled" (tier "a/weak-and-failing"))
+        "a 23%-reliable member whose newest attempt failed is stalled (weak-record band) even though the failure is 3h old")
+    (is (= "proven" (tier "b/strong-one-old-failure"))
+        "one old failure on a 91%-reliable record is history, not a verdict")
+    (is (= "cooling" (tier "c/strong-but-streaking"))
+        "three consecutive failures demote even a strong average — the evidence floor, not the ratio")
+    (is (= "proven" (tier "d/cleared-by-a-success"))
+        "a newer success clears the streak immediately")
+    (is (= true (:stalled (:weak res)))
+        "the demotion is driven by the measured streak, not the 15-minute clock")
+    (is (= false (:cooling (:weak res)))
+        "the clock had expired — this member was demoted on evidence alone")
+    (is (= 1 (:streak (:weak res))))
+    (is (pos? (:valueScore (:weak res)))
+        "cooling reorders; it does not rewrite the measured value")
+    (is (= ["b/strong-one-old-failure" "d/cleared-by-a-success"]
+           (take 2 (:order res)))
+        "the two healthy members hold the head; neither failing one may outrank them")))

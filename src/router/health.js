@@ -219,22 +219,43 @@ export async function loadHealth(db, now = Date.now()) {
 }
 
 /** Attaches reliability/speed/value to each snapshot member and orders by
- * value in five tiers, by expected value of the NEXT attempt:
+ * value in six tiers, by expected value of the NEXT attempt:
  *   0 proven     — tried, answered, and its newest attempt answered
  *   1 thin       — same, but only ONE seller sits inside the bid. It answered,
  *                  so it is real; its supply is one seller deep, so it is not
  *                  the head. (It used to be excluded outright: a ban on a
  *                  belief the ledger can measure. A thin book that cannot
  *                  answer now demotes itself after three attempts.)
- *   2 unproven   — never tried, or tried too few times to judge: neutral
+ *   2 cooling    — a member with a RECORD that answered half its attempts or
+ *                  more, whose newest attempt failed. Its value is measured
+ *                  and positive; it is off right now. It keeps its place
+ *                  ahead of never-tried members, whose value is not measured
+ *                  at all — the alternative is a chain that walks a crowd of
+ *                  unknowns while a 70%-reliable model waits behind them.
+ *   3 unproven   — never tried, or tried too few times to judge: neutral
  *                  weights, ranked after everything that has proven it works
- *   3 cooling    — its newest attempt failed inside HEALTH_COOLDOWN_MS. The
- *                  24h average still looks fine; the last minute does not.
- *   4 disproven  — tried HEALTH_MIN_ATTEMPTS+ times and never once answered
- *                  (speed 0, value 0)
+ *   4 stalled    — a member with a WEAK record (under half its attempts
+ *                  answered) whose newest attempt failed. Bad and getting
+ *                  worse: it drops behind the unknowns, because "might answer"
+ *                  beats "mostly does not, and just did not".
+ *   5 unreliable — its vendor refuses everything it carries (vendor.js)
+ *   6 disproven  — tried HEALTH_MIN_ATTEMPTS+ times and never once answered
+ *                  (speed 0, value 0). The strongest verdict, and it wins
+ *                  over every clock: a member that has never answered does
+ *                  not become "cooling" because its last attempt was recent.
+ *   7 refused    — this door's account answers 403 for it (skipped entirely)
  * The tiers exist so a new model still gets a chance once the proven members
  * are exhausted, without letting an untested model jump a measured workhorse.
  * A single failure never lands a model in "disproven" — evidence floor first.
+ *
+ * Tiers 2 and 4 both mean "failed recently". They are split by the RECORD,
+ * not by the clock, because the two have opposite expected value: one is a
+ * good model having a bad minute, the other is a bad model having a bad day.
+ * The clock (HEALTH_COOLDOWN_MS) still labels the transient case; the streak
+ * outlives it, because a dead member goes quiet precisely BECAUSE the chain
+ * stops reaching it, and quiet must never read as healthy (measured
+ * 2026-12-10: two 22%-reliable members ranked 3rd and 4th of 158, burning the
+ * pre-commit budget ahead of a live leader).
  *
  * `reorder` (owner directive 2026-11-21): the auto chain's membership AND
  * sequence are declared, so health annotates its members without re-sorting
@@ -276,6 +297,21 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
     const cooling = Boolean(h) && Number.isFinite(h.lastFailAt) &&
       !(Number.isFinite(h.lastOkAt) && h.lastOkAt > h.lastFailAt) &&
       ref - h.lastFailAt < HEALTH_COOLDOWN_MS;
+    // A member that answered at least half of its own attempts, on enough
+    // attempts to be a verdict, has a record worth trusting.
+    const strongRecord = attempts >= HEALTH_MIN_ATTEMPTS && reliability >= 0.5;
+    // The cooldown is a clock; a streak is a measurement, and the measurement
+    // outlives the clock. A member whose newest attempts failed does not
+    // become the head of the chain again just because it has not been tried
+    // for fifteen minutes: a dead member goes quiet precisely BECAUSE the
+    // chain stops reaching it, and quiet must not read as healthy (measured
+    // 2026-12-10: two 22%-reliable members sat 3rd and 4th of 158, burning
+    // the pre-commit budget ahead of a live leader). Three consecutive
+    // failures is a verdict on the same evidence floor that makes "disproven"
+    // mean something; a weak record needs only its newest observation. One
+    // old failure on a strong record is history, and stays history.
+    const streak = Number(h?.streak) || 0;
+    const stalled = streak > 0 && (streak >= HEALTH_MIN_ATTEMPTS || !strongRecord);
     // Vendor health (owner directive 2026-12-04): the relay behind a model
     // can refuse everything it carries, and the model's own ledger cannot
     // see that — each of its models looks merely untested. A member whose
@@ -285,13 +321,9 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
     const vs = vendor ? vendorStats[vendor] : null;
     const vTier = vs?.tier || null;
     const ownTier = attempts === 0 ? "unproven"
-      : cooling ? "cooling"
-        : ok > 0 ? (thin ? "thin" : "proven")
-          : (attempts >= HEALTH_MIN_ATTEMPTS ? "disproven" : "unproven");
-    // A member that answers at least half of its own attempts, on enough
-    // attempts to be a verdict, keeps its own tier: one good model must not
-    // be exiled because its relay's OTHER models are dead.
-    const ownStrong = attempts >= HEALTH_MIN_ATTEMPTS && reliability >= 0.5;
+      : attempts >= HEALTH_MIN_ATTEMPTS && ok === 0 ? "disproven"
+        : cooling || stalled ? (strongRecord ? "cooling" : "stalled")
+          : ok > 0 ? (thin ? "thin" : "proven") : "unproven";
     // Account-refused: two or more 403s in the window and not a single answer.
     // A model that answers once loses the mark immediately, so the door heals
     // itself without a manual list — and because the evidence is that door's
@@ -299,16 +331,16 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
     const accountRefused = Number(h?.refused) >= 2 && ok === 0;
     const valueTier = accountRefused ? "refused"
       : ownTier === "disproven" ? "disproven"
-        : vTier === "unreliable" && !ownStrong ? "unreliable" : ownTier;
+        : vTier === "unreliable" && !strongRecord ? "unreliable" : ownTier;
     return { ...m, thinBook: thin, reliability: round(reliability), speed: round(speed),
       valueScore: score === null ? null : round((score * reliability * speed) / cost),
-      measuredAttempts: attempts, cooling, valueTier,
+      measuredAttempts: attempts, cooling, stalled, streak, valueTier,
       accountRefused, refusedCount: Number(h?.refused) || 0,
       p90Ms: Number.isFinite(h?.p90Ms) ? h.p90Ms : null,
       ...(vendor ? { vendor, vendorTier: vTier,
         vendorAttempts: vs?.attempts ?? null, vendorRate: vs?.rate ?? null } : {}) };
   });
-  const tierRank = { proven: 0, thin: 1, unproven: 2, cooling: 3, unreliable: 4, disproven: 5, refused: 6 };
+  const tierRank = { proven: 0, thin: 1, cooling: 2, unproven: 3, stalled: 4, unreliable: 5, disproven: 6, refused: 7 };
   if (reorder) {
     ranked.sort((a, b) => tierRank[a.valueTier] - tierRank[b.valueTier] ||
       (b.valueScore ?? -1) - (a.valueScore ?? -1) ||
