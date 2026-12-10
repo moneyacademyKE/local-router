@@ -349,3 +349,30 @@
         "the chain states its parameters where a declared chain once stated its member list")
     (is (some #(re-find #"no intelligence score" %) (get-in res [:diagnostics :warnings]))
         "the diagnostics count and name the models it could not rank, cheapest first")))
+
+(deftest network-wide-429-does-not-demote-a-working-model
+  ;; Audit P5 (2026-12-10): the live gateway answered `capacity_saturated:
+  ;; 23,992 of 30,654 sellers out` — 78% of the WHOLE network — and the quota
+  ;; probe turned that into a two-hour demotion of cb/deepseek-v4.1-flash, the
+  ;; model doing 70% of the work. The executor already refuses to treat 429 as
+  ;; model-scoped; the measurement side now agrees.
+  (let [res (run-node-eval
+             "import { classifyQuotaProbe, QUOTA_EXHAUSTED_FRACTION } from './src/router/auto.js';
+              console.log(JSON.stringify({
+                networkPressure: classifyQuotaProbe(429, 'capacity_saturated: 23,992 of 30,654 sellers out'),
+                ownBookDry: classifyQuotaProbe(429, '2,215 of 2,221 sellers out of quota or cooling down'),
+                unparsed: classifyQuotaProbe(429, 'slow down'),
+                ok: classifyQuotaProbe(200, ''),
+                refused: classifyQuotaProbe(403, 'model disabled'),
+                fraction: QUOTA_EXHAUSTED_FRACTION
+              }));")]
+    (is (= "capacity" (get-in res [:networkPressure :status]))
+        "a network-wide 429 is the weather, not this model's verdict")
+    (is (= 23992 (get-in res [:networkPressure :sellersOut])))
+    (is (= "quota" (get-in res [:ownBookDry :status]))
+        "a model whose own book is dry is still demoted")
+    (is (= "capacity" (get-in res [:unparsed :status]))
+        "an unparseable 429 never demotes")
+    (is (= "ok" (get-in res [:ok :status])))
+    (is (= "refused" (get-in res [:refused :status])))
+    (is (= 0.95 (:fraction res)) "the threshold is explicit, not folklore")))

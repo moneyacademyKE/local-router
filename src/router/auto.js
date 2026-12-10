@@ -218,24 +218,54 @@ export function applyQuotaHealth(snapshot, quota) {
 
 const QUOTA_SELLERS = /([\d,]+)\s+of\s+([\d,]+)\s+sellers/i;
 
-function classifyQuotaProbe(status, message) {
+/**
+ * How empty a model's seller book must be before a 429 counts as ITS verdict.
+ *
+ * 0.95 keeps a genuinely dry book (the live fixture: 2,215 of 2,221 out) while
+ * ignoring network-wide pressure (the live 2026-12-10 case: 23,992 of 30,654,
+ * 78%, which demoted the chain's busiest model for two hours).
+ */
+export const QUOTA_EXHAUSTED_FRACTION = 0.95;
+
+/**
+ * Classify one quota probe.
+ *
+ * A 429 is only a verdict about THIS member when its own seller book is empty.
+ * The gateway also answers 429 for network-wide capacity pressure — the live
+ * evidence on 2026-12-10 was `capacity_saturated: 23,992 of 30,654 sellers out`,
+ * 78% of the whole network — and demoting a model for that is demoting it for
+ * the weather (audit P5). The executor already refuses to treat 429 as
+ * model-scoped; this is the same rule on the measurement side, so the two
+ * components finally agree about the same status code.
+ *
+ * Demoting (status "quota") therefore requires evidence that this model's book
+ * is effectively empty — at least QUOTA_EXHAUSTED_FRACTION of its sellers out.
+ * Partial pressure and unparseable bodies are informational ("capacity"), and
+ * "absent, malformed, or stale quota data is a no-op, never a demotion" still
+ * holds.
+ */
+export function classifyQuotaProbe(status, message) {
   if (status === 200) return { status: "ok" };
   if (status === 429) {
     const match = QUOTA_SELLERS.exec(message || "");
+    if (!match) return { status: "capacity", detail: "unparsed_429" };
     const num = (s) => Number(s.replace(/,/g, ""));
-    return { status: "quota",
-      ...(match ? { sellersOut: num(match[1]), sellersTotal: num(match[2]) } : {}) };
+    const sellersOut = num(match[1]);
+    const sellersTotal = num(match[2]);
+    const exhausted = sellersTotal > 0 && (sellersOut / sellersTotal) >= QUOTA_EXHAUSTED_FRACTION;
+    return { status: exhausted ? "quota" : "capacity",
+      sellersOut, sellersTotal, ...(exhausted ? {} : { detail: "partial_capacity" }) };
   }
   if (status === 403) return { status: "refused" };
   return { status: "unknown" };
 }
 
 /** Measures seller quota: one tiny completion (max_tokens 8) per member,
- * fired every 30 minutes by the scheduled handler. 200 = ok, 429 = sellers out of
- * quota (evidence parsed from the refusal), 403 = refused, anything else =
- * unknown — a network flake never demotes. Probes carry the output bid
- * header so measurement can never overspend. Persists best-effort to the
- * chain's quota row; the returned payload is the truth either way. */
+ * fired every 30 minutes by the scheduled handler. 200 = ok, 403 = refused,
+ * 429 = capacity pressure (demotes only when THIS model's sellers are all out),
+ * anything else = unknown — a network flake never demotes. Probes carry the
+ * output bid header so measurement can never overspend. Persists best-effort to
+ * the chain's quota row; the returned payload is the truth either way. */
 export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date.now(), chain = MARKET_CHAINS[AUTO_MODEL]) {
   const baseUrl = env?.INFERHUB_BASE_URL || "https://api.inferhub.dev/v1";
   const results = {};
