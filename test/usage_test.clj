@@ -50,3 +50,37 @@
       (is (= 7 (:completionTokens res)) "completion tokens captured from the usage frame")
       (is (= 4 (:cachedTokens res)) "cached tokens captured from prompt_tokens_details")
       (is (number? (:costUsd res)) "cost computed from the spot quote when upstream reports none"))))
+
+(deftest no-fabricated-usage-when-the-provider-reports-none
+  ;; Audit P8 (2026-12-10): two different invented defaults for the same missing
+  ;; fact — {15,25,40} at the attempt boundary and {20,30} in the loop. A
+  ;; provider that reports nothing must leave the ledger empty, the same way
+  ;; the streaming path already does, never bill an estimate nobody measured.
+  (let [res (run-node-eval
+             "import { executeWithFallback } from './src/router/client.js';
+              import { createMetricsStore } from './src/router/metrics.js';
+
+              const metricsStore = createMetricsStore();
+              const fetchFn = async () => new Response(JSON.stringify({
+                choices: [{ index: 0, message: { role: 'assistant', content: 'no usage here' } }]
+              }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+              const result = await executeWithFallback({
+                candidates: [{ providerId: 'quiet-node', modelId: 'ali/glm-5.3',
+                               blendedPrice: 0.01, quote: { prompt: 0.01, completion: 0.02 }, savingsPct: 90 }],
+                requestBody: { messages: [{ role: 'user', content: 'hi' }] },
+                apiKey: 'test-key', metricsStore, fetchFn
+              });
+
+              console.log(JSON.stringify({
+                success: result.success,
+                usage: result.usage,
+                promptTokens: metricsStore.usage.promptTokens,
+                completionTokens: metricsStore.usage.completionTokens,
+                totalCostUsd: metricsStore.usage.totalCostUsd
+              }));")]
+    (is (:success res) "the call still succeeds")
+    (is (nil? (:usage res)) "absent usage stays absent, not a fabricated object")
+    (is (= 0 (:promptTokens res)) "no invented prompt tokens")
+    (is (= 0 (:completionTokens res)) "no invented completion tokens")
+    (is (= 0 (:totalCostUsd res)) "no invented spend")))

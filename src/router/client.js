@@ -101,7 +101,13 @@ async function executeCandidateRequest({
       responseBody: json,
       latencyMs: totalMs,
       ttftMs: totalMs,
-      usage: json.usage || { prompt_tokens: 15, completion_tokens: 25, total_tokens: 40 }
+      // Absent means absent (audit P8, 2026-12-10). This used to invent
+      // {15, 25, 40} tokens, and the caller invented a different {20, 30} on
+      // top — two fabricated defaults for the same missing fact. The streaming
+      // path already records null when a provider reports nothing; the
+      // non-streaming path now does the same instead of billing an estimate
+      // nobody measured.
+      usage: json.usage || null
     };
   } catch (err) {
     clearTimeout(timeoutId);
@@ -228,17 +234,26 @@ export function executeWithFallback({
       }
 
       if (result.success) {
-        const usage = result.usage || { prompt_tokens: 20, completion_tokens: 30 };
-        const promptTokens = usage.prompt_tokens || 20;
-        const completionTokens = usage.completion_tokens || 30;
+        // No invented tokens (audit P8): a provider that reports no usage
+        // leaves the ledger's token and cost columns empty, exactly as the
+        // streaming path does. Zeros are honest; 20/30 was a guess wearing a
+        // measurement's clothes.
+        const usage = result.usage || null;
+        const promptTokens = Number.isFinite(usage?.prompt_tokens) ? usage.prompt_tokens : null;
+        const completionTokens = Number.isFinite(usage?.completion_tokens) ? usage.completion_tokens : null;
+        const measured = promptTokens !== null && completionTokens !== null;
 
         const official = getOfficialPrice(candidate.modelId);
         const spot = candidate.quote || { prompt: candidate.blendedPrice, completion: candidate.blendedPrice };
 
-        const costUsd = Number((((promptTokens / 1e6) * (spot.prompt || 0.1)) +
-                                ((completionTokens / 1e6) * (spot.completion || 0.1))).toFixed(7));
-        const officialCostUsd = Number((((promptTokens / 1e6) * official.prompt) +
-                                        ((completionTokens / 1e6) * official.completion)).toFixed(7));
+        const costUsd = measured
+          ? Number((((promptTokens / 1e6) * (spot.prompt || 0.1)) +
+                    ((completionTokens / 1e6) * (spot.completion || 0.1))).toFixed(7))
+          : null;
+        const officialCostUsd = measured
+          ? Number((((promptTokens / 1e6) * official.prompt) +
+                    ((completionTokens / 1e6) * official.completion)).toFixed(7))
+          : null;
 
         recordSample(metricsStore, candidate.providerId, candidate.modelId, {
           latencyMs: result.latencyMs || 250,
@@ -248,15 +263,28 @@ export function executeWithFallback({
           costUsd
         });
 
-        recordUsage(metricsStore, {
-          modelId: candidate.modelId,
-          providerId: candidate.providerId,
-          promptTokens,
-          completionTokens,
-          costUsd,
-          officialCostUsd,
-          reason: candidate.isPrimary ? "primary-model" : "budget-fallback"
-        });
+        if (measured) {
+          recordUsage(metricsStore, {
+            modelId: candidate.modelId,
+            providerId: candidate.providerId,
+            promptTokens,
+            completionTokens,
+            costUsd,
+            officialCostUsd,
+            reason: candidate.isPrimary ? "primary-model" : "budget-fallback"
+          });
+        } else {
+          recordUsage(metricsStore, {
+            modelId: candidate.modelId,
+            providerId: candidate.providerId,
+            promptTokens: 0,
+            completionTokens: 0,
+            costUsd: 0,
+            officialCostUsd: 0,
+            usageMissing: true,
+            reason: candidate.isPrimary ? "primary-model" : "budget-fallback"
+          });
+        }
 
         return {
           ...result,
