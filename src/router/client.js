@@ -358,6 +358,12 @@ export async function executeWithChainFallback({ requestedModel, rank, execute }
       if (fbResult.success) {
         result = fbResult;
         result.attempts = primaryAttempts + (fbResult.attempts || 1);
+        // Merge, do not replace (audit P6): the primary rung's failures are
+        // real attempts against real models, and dropping them because a later
+        // rung answered under-counts the ledger — the demotion logic then sees
+        // a model that failed only as a model that was never tried. The
+        // both-failed branch below always merged; this one did not.
+        result.failoverErrors = [...primaryErrors, ...(fbResult.failoverErrors || [])];
         fallbackChain = fallbackName;
         candidates = fbCandidates;
       } else {

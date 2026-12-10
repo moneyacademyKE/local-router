@@ -94,11 +94,14 @@
                   success: result.success,
                   fallbackChain,
                   attempts: result.attempts,
-                  servedCount: candidates.length
+                  servedCount: candidates.length,
+                  errors: (result.failoverErrors || []).map(e => e.modelId)
                 }));")]
       (is (:success res) "fallback success serves the request")
       (is (= "infered/glm-budget" (:fallbackChain res)))
-      (is (= 2 (:attempts res)) "success path still sums attempts: 1 + 1"))))
+      (is (= 2 (:attempts res)) "success path still sums attempts: 1 + 1")
+      (is (= ["m-a"] (:errors res))
+          "P6: the primary rung's failure survives a fallback success"))))
 
 (deftest test-chain-fallback-streaming-getter-merge
   (testing "fallback success on a STREAMING result (getter-only attempts, live view for splices) must not crash the merge"
