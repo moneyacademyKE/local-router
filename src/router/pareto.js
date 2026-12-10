@@ -254,6 +254,7 @@ export function rankCandidates({
         // policy looked live in the diagnostics payload (built from the
         // snapshot) and was dead on the wire (built from this object).
         p90Ms: Number.isFinite(m.p90Ms) ? m.p90Ms : null,
+        p90Samples: Number.isFinite(m.p90Samples) ? m.p90Samples : null,
         circuitTripped: isCircuitOpen(metricsStore, providerId, m.modelId), ...stats };
     }).sort((a, b) => Number(a.circuitTripped) - Number(b.circuitTripped) || a.chainIndex - b.chainIndex);
   }

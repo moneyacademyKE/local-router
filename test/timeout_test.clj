@@ -13,28 +13,47 @@
 ;; attempts. Unmeasured models keep the request default, so the change is
 ;; invisible until the ledger has evidence. Timeouts were 105 of ~150 failures
 ;; in 24h (2026-12-07): a fast model holding the ladder for 25s when it is dead.
+;;
+;; Two corrections from the 2026-12-10 audit (P2, P3):
+;;  - the figure now WIDENS as well as tightens, up to MAX_MEASURED_TIMEOUT_MS.
+;;    `min(default, p90*1.5)` meant a model whose working calls take 40s was cut
+;;    at 25s forever and could never prove otherwise.
+;;  - a p90 resting on fewer than P90_MIN_SAMPLES successes is not a percentile
+;;    (with n=4 it is the third smallest), so it does not move the timeout.
 
 (deftest test-timeout-policy
-  (testing "p90 drives the ceiling; absence of measurement changes nothing"
+  (testing "a measured p90 sets the ceiling in both directions; small samples do not act"
     (let [res (run-node-eval
-               "import { attemptTimeoutFor, MIN_MODEL_TIMEOUT_MS, P90_PADDING } from './src/router/timeout.js';
-                const t = (p90) => attemptTimeoutFor({ p90Ms: p90 }, 25000);
+               "import { attemptTimeoutFor, MIN_MODEL_TIMEOUT_MS, P90_PADDING,
+                         P90_MIN_SAMPLES, MAX_MEASURED_TIMEOUT_MS } from './src/router/timeout.js';
+                const many = (p90) => attemptTimeoutFor({ p90Ms: p90, p90Samples: 200 }, 25000);
+                const few = (p90) => attemptTimeoutFor({ p90Ms: p90, p90Samples: 4 }, 25000);
                 console.log(JSON.stringify({
-                  unmeasured: t(null),
-                  zero: t(0),
-                  fast: t(4000),
-                  slow: t(20000),
-                  beyondCeiling: t(30000),
+                  unmeasured: attemptTimeoutFor({ p90Ms: null }, 25000),
+                  zero: many(0),
+                  fast: many(4000),
+                  slow: many(20000),
+                  widens: many(30000),
+                  beyondCeiling: many(100000),
+                  thinSamples: few(1000),
+                  thinSlow: few(30000),
                   min: MIN_MODEL_TIMEOUT_MS,
-                  padding: P90_PADDING
+                  padding: P90_PADDING,
+                  minSamples: P90_MIN_SAMPLES,
+                  measuredCeiling: MAX_MEASURED_TIMEOUT_MS
                 }));")]
       (is (= 25000 (:unmeasured res)) "no measurement keeps the default")
       (is (= 25000 (:zero res)) "a zero reading is not a measurement")
       (is (= 8000 (:fast res)) "a fast model is floored, not cut to its raw p90")
-      (is (= 25000 (:slow res)) "the request ceiling is never exceeded")
-      (is (= 25000 (:beyondCeiling res)) "a p90 past the ceiling is clamped")
+      (is (= 30000 (:slow res)) "a 20s p90 pads to 30s")
+      (is (= 45000 (:widens res)) "P2: the measurement widens past the 25s default")
+      (is (= 90000 (:beyondCeiling res)) "a p90 past the measured ceiling is clamped")
+      (is (= 25000 (:thinSamples res)) "P3: four samples never tighten the timeout")
+      (is (= 45000 (:thinSlow res)) "P3: but a thin, slow book may widen it")
       (is (= 8000 (:min res)))
-      (is (= 1.5 (:padding res))))))
+      (is (= 1.5 (:padding res)))
+      (is (= 20 (:minSamples res)))
+      (is (= 90000 (:measuredCeiling res))))))
 
 ;; A non-streaming fetch resolves on the LAST byte, so p90-of-first-byte is the
 ;; wrong statistic for it: the flat 25s default capped the whole ANSWER at

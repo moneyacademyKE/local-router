@@ -26,16 +26,54 @@ export const MIN_MODEL_TIMEOUT_MS = 8000;
 export const P90_PADDING = 1.5;
 
 /**
+ * Below this many successful samples a p90 is not a percentile, it is one of
+ * three or four data points — with n=4 the "p90" is the third smallest, so the
+ * figure describes the FAST end of a model's envelope. Acting on it cuts the
+ * model's ordinary working calls, records them as failures, and demotes it for
+ * being slow (P3, 2026-12-10 audit: cb/glm-5.4 read 28.7s at n=4 against a true
+ * 86.0s envelope). Unmeasured is safer than mismeasured.
+ */
+export const P90_MIN_SAMPLES = 20;
+
+/**
+ * Ceiling for a MEASURED model, above the request default.
+ *
+ * The old policy was `min(default, p90 * 1.5)`, so the measurement could only
+ * ever LOWER a timeout — 52 of 13,959 successful attempts in a week took longer
+ * than 25s, and every one of cb/glm-5.4's successes sat above the clamp meant
+ * to describe it (P2, 2026-12-10 audit). A model whose working calls take 40s
+ * was killed at 25s forever and could never demonstrate otherwise.
+ *
+ * The measured figure now widens as well as tightens, up to this ceiling: a
+ * genuinely slow model gets the room its own record asks for, while the request
+ * stays bounded. A dead model still fails fast, because a dead model has no
+ * successful samples to widen it.
+ */
+export const MAX_MEASURED_TIMEOUT_MS = 90000;
+
+/**
  * The timeout for one attempt against `candidate`.
  *
- * @param candidate  chain member; `p90Ms` is its measured p90 (null when unmeasured)
- * @param defaultTimeoutMs  the request-level ceiling — never exceeded
+ * @param candidate  chain member; `p90Ms` is its measured p90 (null when
+ *                   unmeasured) and `p90Samples` how many successes it rests on
+ * @param defaultTimeoutMs  the request-level default — a floor for measured
+ *                   models, an exact ceiling for unmeasured ones
  */
 export function attemptTimeoutFor(candidate, defaultTimeoutMs) {
   const p90 = Number.isFinite(candidate?.p90Ms) && candidate.p90Ms > 0 ? candidate.p90Ms : null;
   if (p90 === null) return defaultTimeoutMs;
   const padded = Math.round(p90 * P90_PADDING);
-  return Math.max(MIN_MODEL_TIMEOUT_MS, Math.min(defaultTimeoutMs, padded));
+  const ceiling = Math.max(defaultTimeoutMs, MAX_MEASURED_TIMEOUT_MS);
+  const samples = Number.isFinite(candidate?.p90Samples) ? candidate.p90Samples : 0;
+  if (samples < P90_MIN_SAMPLES) {
+    // Thin book: the figure may WIDEN the timeout but never tighten it. A
+    // model whose few successes are slow gets room to earn more samples; one
+    // whose few successes are fast keeps the default, so nothing is cut that
+    // the default would have allowed. Letting a thin figure tighten would
+    // starve the model of exactly the successes it needs to stop being thin.
+    return Math.min(ceiling, Math.max(defaultTimeoutMs, padded));
+  }
+  return Math.min(ceiling, Math.max(MIN_MODEL_TIMEOUT_MS, padded));
 }
 
 /**

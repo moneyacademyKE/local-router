@@ -111,8 +111,14 @@ export async function aggregateHealth(db, now = Date.now()) {
   // (timeout.js). A timeout's latency measures the timeout, not the model, so
   // failed attempts are excluded. SQLite has no percentile function, so the
   // rank of the 90th-percentile sample is selected directly.
+  //
+  // The sample COUNT travels with the figure (P3, 2026-12-10 audit): with four
+  // successes the "p90" is the third of four, so a new model gets a tight
+  // timeout, its slow-but-working calls get cut, and the failures brand it
+  // unreliable — the measurement meant to protect it is what punishes it.
+  // timeout.js refuses to act on a figure below its confidence floor.
   const p90 = await db.prepare(
-    "SELECT model, latency_ms FROM (" +
+    "SELECT model, latency_ms, cnt FROM (" +
     "  SELECT model, latency_ms, " +
     "    ROW_NUMBER() OVER (PARTITION BY model ORDER BY latency_ms) AS rn, " +
     "    COUNT(*) OVER (PARTITION BY model) AS cnt " +
@@ -122,7 +128,10 @@ export async function aggregateHealth(db, now = Date.now()) {
   ).bind(window).all().catch(() => ({ results: [] }));
   for (const r of p90?.results || []) {
     const m = models[r.model];
-    if (m && Number.isFinite(r.latency_ms) && r.latency_ms > 0) m.p90Ms = r.latency_ms;
+    if (m && Number.isFinite(r.latency_ms) && r.latency_ms > 0) {
+      m.p90Ms = r.latency_ms;
+      m.p90Samples = Number.isFinite(r.cnt) ? r.cnt : null;
+    }
   }
 
   // Failure classes per model: the same "fail" split by what actually happened.
@@ -337,6 +346,7 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
       measuredAttempts: attempts, cooling, stalled, streak, valueTier,
       accountRefused, refusedCount: Number(h?.refused) || 0,
       p90Ms: Number.isFinite(h?.p90Ms) ? h.p90Ms : null,
+      p90Samples: Number.isFinite(h?.p90Samples) ? h.p90Samples : null,
       ...(vendor ? { vendor, vendorTier: vTier,
         vendorAttempts: vs?.attempts ?? null, vendorRate: vs?.rate ?? null } : {}) };
   });
