@@ -62,8 +62,12 @@ export function attemptTimeoutFor(candidate, defaultTimeoutMs) {
 /** Prefill + queue room on top of the output allowance. Measured 3.0s at 60k. */
 export const PREFILL_ALLOWANCE_MS = 8000;
 
-/** Per output token, padded over the measured ~4.1ms so a slow seller fits. */
-export const MS_PER_OUTPUT_TOKEN = 5;
+/** Per output token, padded over the measured rate. Two doors, two speeds:
+ *  the local door generates at ~4.1ms/token (6,033 tokens in 24.8s) while the
+ *  cloud door measured 26.7ms/token (1,768 tokens in 47.3s) on the same day.
+ *  Sizing from the fast door alone still cut the slow one, so the constant
+ *  covers the slower measurement; MAX_NONSTREAM_TIMEOUT_MS bounds the cost. */
+export const MS_PER_OUTPUT_TOKEN = 30;
 
 /** Ceiling for one non-streaming attempt: long answers, still bounded. */
 export const MAX_NONSTREAM_TIMEOUT_MS = 120000;

@@ -59,10 +59,10 @@
                   budgetCapConst: MAX_NONSTREAM_BUDGET_MS
                 }));")]
       (is (= 60000 (:noDeclared res)) "no declared output budget falls back to the pre-commit floor, not 25s")
-      (is (= 60000 (:small res)) "4k output tokens fit inside the floor")
-      (is (= 108000 (:large res)) "20k tokens buys 8s prefill + 100s of generation")
+      (is (= 120000 (:small res)) "4k output tokens buys room at the cloud's measured 26.7ms/token")
+      (is (= 120000 (:large res)) "20k tokens is capped, not unbounded")
       (is (= 120000 (:capped res)) "the ceiling still bounds one attempt")
-      (is (= 108000 (:alt res)) "max_completion_tokens is honoured too")
+      (is (= 120000 (:alt res)) "max_completion_tokens is honoured too")
       (is (= 120000 (:budget res)) "the ladder admits two full attempts")
       (is (= 180000 (:budgetCap res)) "the ladder itself is capped")
       (is (= 120000 (:cap res)))
