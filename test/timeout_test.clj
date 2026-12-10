@@ -36,36 +36,65 @@
       (is (= 8000 (:min res)))
       (is (= 1.5 (:padding res))))))
 
-(deftest test-p90-reaches-the-attempt
-  (testing "A non-streaming attempt against a measured-fast member is cut at the floor, not 25s"
+;; A non-streaming fetch resolves on the LAST byte, so p90-of-first-byte is the
+;; wrong statistic for it: the flat 25s default capped the whole ANSWER at
+;; roughly 6k output tokens. Measured 2026-12-10: a max_tokens:4000 request
+;; died `504 - pre-commit budget exhausted after 60003ms` after three 25s cuts,
+;; while a 6,033-token answer had taken 24.8s on an attempt that did land.
+
+(deftest test-nonstream-policy
+  (testing "A non-streaming attempt is sized by the answer, not by first-byte p90"
+    (let [res (run-node-eval
+               "import { nonStreamingTimeoutFor, nonStreamingBudgetFor,
+                         MAX_NONSTREAM_TIMEOUT_MS, MAX_NONSTREAM_BUDGET_MS } from './src/router/timeout.js';
+                console.log(JSON.stringify({
+                  noDeclared: nonStreamingTimeoutFor({}, 25000, 60000),
+                  small: nonStreamingTimeoutFor({ max_tokens: 4000 }, 25000, 60000),
+                  large: nonStreamingTimeoutFor({ max_tokens: 20000 }, 25000, 60000),
+                  capped: nonStreamingTimeoutFor({ max_tokens: 40000 }, 25000, 60000),
+                  alt: nonStreamingTimeoutFor({ max_completion_tokens: 20000 }, 25000, 60000),
+                  budget: nonStreamingBudgetFor(60000, 60000),
+                  budgetCap: nonStreamingBudgetFor(120000, 60000),
+                  cap: MAX_NONSTREAM_TIMEOUT_MS,
+                  budgetCapConst: MAX_NONSTREAM_BUDGET_MS
+                }));")]
+      (is (= 60000 (:noDeclared res)) "no declared output budget falls back to the pre-commit floor, not 25s")
+      (is (= 60000 (:small res)) "4k output tokens fit inside the floor")
+      (is (= 108000 (:large res)) "20k tokens buys 8s prefill + 100s of generation")
+      (is (= 120000 (:capped res)) "the ceiling still bounds one attempt")
+      (is (= 108000 (:alt res)) "max_completion_tokens is honoured too")
+      (is (= 120000 (:budget res)) "the ladder admits two full attempts")
+      (is (= 180000 (:budgetCap res)) "the ladder itself is capped")
+      (is (= 120000 (:cap res)))
+      (is (= 180000 (:budgetCapConst res))))))
+
+(deftest test-nonstream-outlives-the-first-byte-ceiling
+  (testing "A non-streaming attempt is not cut at the first-byte floor"
     (let [res (run-node-eval
                "import { executeWithFallback } from './src/router/client.js';
                 import { createMetricsStore } from './src/router/metrics.js';
                 const metricsStore = createMetricsStore();
-                let seenTimeout = null;
                 const fetchFn = async (_url, opts) => {
-                  // Honour the abort signal like real fetch: the attempt dies
-                  // when the per-model timeout fires, not when this promise does.
+                  // Honour the abort signal like real fetch does.
                   await new Promise((resolve, reject) => {
-                    const t = setTimeout(resolve, 30000);
+                    const t = setTimeout(resolve, 9000);
                     if (opts.signal) opts.signal.addEventListener('abort', () => {
                       clearTimeout(t);
                       reject(new Error('aborted'));
                     }, { once: true });
                   });
-                  return new Response('late', { status: 200 });
+                  return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }),
+                                      { status: 200, headers: { 'Content-Type': 'application/json' } });
                 };
                 const started = Date.now();
                 const result = await executeWithFallback({
                   candidates: [{ providerId: 'slow-node', modelId: 'cb/fast-model', savingsPct: 99,
-                                 blendedPrice: 0.01, p90Ms: 4000 }],
-                  requestBody: { stream: false, messages: [{ role: 'user', content: 'hi' }] },
-                  apiKey: 'test-key', metricsStore, fetchFn
+                                 blendedPrice: 0.01, p90Ms: 100 }],
+                  requestBody: { stream: false, max_tokens: 2000,
+                                 messages: [{ role: 'user', content: 'hi' }] },
+                  apiKey: 'test-key', metricsStore, fetchFn,
+                  timeoutMs: 5000, preCommitBudgetMs: 10000
                 });
-                console.log(JSON.stringify({
-                  elapsed: Date.now() - started,
-                  success: result.success,
-                  status: result.status
-                }));")]
-      (is (< (:elapsed res) 15000) "the attempt was cut well inside the old 25s ceiling")
-      (is (false? (:success res))))))
+                console.log(JSON.stringify({ elapsed: Date.now() - started, success: result.success }));")]
+      (is (true? (:success res)) "the answer arrived; the first-byte floor did not cut it")
+      (is (> (:elapsed res) 8000) "it outlived the 8s floor the old policy applied"))))

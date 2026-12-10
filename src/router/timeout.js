@@ -37,3 +37,62 @@ export function attemptTimeoutFor(candidate, defaultTimeoutMs) {
   const padded = Math.round(p90 * P90_PADDING);
   return Math.max(MIN_MODEL_TIMEOUT_MS, Math.min(defaultTimeoutMs, padded));
 }
+
+/**
+ * The same measurement is wrong for a NON-STREAMING call.
+ *
+ * `attemptTimeoutFor` describes TIME TO FIRST BYTE: the streaming executor
+ * clears its timer when response headers arrive, so p90 of successful
+ * attempts is exactly the right statistic. A non-streaming fetch resolves
+ * only when the LAST byte arrives, so the same number is a cap on the whole
+ * ANSWER — and the flat 25s default silently truncates any generation longer
+ * than about 6k output tokens.
+ *
+ * Measured on this door (2026-12-10): 6,033 output tokens in 24.8s (~4.1ms
+ * per token); a 60k-token prefill reached first byte in 3.0s; and a
+ * `max_tokens: 4000` request was cut three times and answered
+ * `504 — pre-commit budget exhausted after 60003ms`. The client asked for the
+ * tokens and the router refused to wait for them.
+ *
+ * So a non-streaming attempt gets a floor of the pre-commit budget (that
+ * constant already encodes how long we will keep a client waiting) plus a
+ * generation allowance derived from the client's own `max_tokens`.
+ */
+
+/** Prefill + queue room on top of the output allowance. Measured 3.0s at 60k. */
+export const PREFILL_ALLOWANCE_MS = 8000;
+
+/** Per output token, padded over the measured ~4.1ms so a slow seller fits. */
+export const MS_PER_OUTPUT_TOKEN = 5;
+
+/** Ceiling for one non-streaming attempt: long answers, still bounded. */
+export const MAX_NONSTREAM_TIMEOUT_MS = 120000;
+
+/** Ceiling for the whole non-streaming ladder: two full attempts, no more. */
+export const MAX_NONSTREAM_BUDGET_MS = 180000;
+
+/**
+ * Per-attempt ceiling for a non-streaming call.
+ *
+ * @param requestBody  the client's body; `max_tokens` (or `max_completion_tokens`)
+ *                     is the client's own statement of how much output it wants
+ * @param defaultTimeoutMs  the streaming default, used as a floor only
+ * @param budgetFloorMs     the pre-commit budget: the shortest a whole answer may take
+ */
+export function nonStreamingTimeoutFor(requestBody, defaultTimeoutMs, budgetFloorMs) {
+  const declared = Number(requestBody?.max_tokens ?? requestBody?.max_completion_tokens);
+  const allowance = Number.isFinite(declared) && declared > 0
+    ? PREFILL_ALLOWANCE_MS + Math.round(declared * MS_PER_OUTPUT_TOKEN)
+    : 0;
+  const floor = Math.max(defaultTimeoutMs, budgetFloorMs || 0);
+  return Math.min(Math.max(floor, allowance), MAX_NONSTREAM_TIMEOUT_MS);
+}
+
+/**
+ * The ladder budget for a non-streaming call: enough for two attempts at the
+ * size the answer needs. One attempt alone would make the first dead member
+ * fatal; three would multiply the wait by a timeout that is already large.
+ */
+export function nonStreamingBudgetFor(attemptCeilingMs, defaultBudgetMs) {
+  return Math.min(Math.max(defaultBudgetMs, attemptCeilingMs * 2), MAX_NONSTREAM_BUDGET_MS);
+}

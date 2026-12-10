@@ -10,7 +10,7 @@ import { executeStreamingWithSplice, DEFAULT_FIRST_BYTE_TIMEOUT_MS, DEFAULT_PRE_
 import { classifyExhaustion } from "./exhaustion.js";
 import { isCodexCreditRefusal } from "./quota.js";
 import { repairBodyFor } from "./repair.js";
-import { attemptTimeoutFor } from "./timeout.js";
+import { nonStreamingTimeoutFor, nonStreamingBudgetFor } from "./timeout.js";
 
 const DEFAULT_TIMEOUT_MS = 25000;
 
@@ -148,8 +148,25 @@ export function executeWithFallback({
     // clamps each attempt to the budget that admitted it; this loop used to
     // accept preCommitBudgetMs and never read it, so two 25s timeouts ran
     // 50s against a 30s budget (live 2026-11-18/19, infered/auto).
+    // Non-streaming pays for the whole ANSWER inside the attempt timeout:
+    // fetch resolves on the last byte, so a 25s first-byte cap silently
+    // truncates any long generation (measured 2026-12-10: a max_tokens:4000
+    // request died 504 after three 25s cuts). Size the ceiling and the ladder
+    // from the client's own output budget instead of the streaming default.
+    //
+    // A caller that TIGHTENS the budget is tightening the whole contract, so
+    // the widening applies only to the default: an explicit 300ms budget must
+    // still cut the attempt at 300ms (chase_test pins this).
+    const tightenedBudget = preCommitBudgetMs < DEFAULT_PRE_COMMIT_BUDGET_MS;
+    const sizedCeilingMs = nonStreamingTimeoutFor(requestBody, timeoutMs, preCommitBudgetMs);
+    const attemptCeilingMs = tightenedBudget
+      ? Math.min(preCommitBudgetMs, sizedCeilingMs)
+      : sizedCeilingMs;
+    const budgetMs = tightenedBudget
+      ? preCommitBudgetMs
+      : nonStreamingBudgetFor(attemptCeilingMs, preCommitBudgetMs);
     const startedAt = Date.now();
-    const remainingBudgetMs = () => preCommitBudgetMs - (Date.now() - startedAt);
+    const remainingBudgetMs = () => budgetMs - (Date.now() - startedAt);
     let budgetCut = false;
     // Same contract as the streaming path: a 4xx from upstream is an account
     // verdict about the MODEL, not a flaky node — one refusal poisons every
@@ -187,7 +204,10 @@ export function executeWithFallback({
           apiKey,
           fetchFn,
           baseUrl,
-          timeoutMs: Math.min(attemptTimeoutFor(candidate, timeoutMs), leftMs),
+          // The p90 clamp describes TIME TO FIRST BYTE and is meaningless for
+          // a call that waits for the whole body, so non-streaming uses the
+          // ceiling directly rather than attemptTimeoutFor().
+          timeoutMs: Math.min(attemptCeilingMs, leftMs),
           requestSignal
         });
       };

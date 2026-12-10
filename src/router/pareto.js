@@ -247,6 +247,13 @@ export function rankCandidates({
         quality: meta.quality, blendedPrice: quote.blendedPrice, outputTokenPrice: m.completion,
         savingsPct: calculateSavingsPct(m.modelId, quote), isPrimary: i === 0, chainIndex: i,
         escalationLevel: 0, budgetTier: bid, maxOutputPrice: bid,
+        // The candidate is rebuilt from a field whitelist, so anything the
+        // ranking attached must be carried explicitly or it dies here. p90Ms
+        // was missing: attemptTimeoutFor() saw null on EVERY served request and
+        // every attempt used the flat 25s default, which is why the timeout
+        // policy looked live in the diagnostics payload (built from the
+        // snapshot) and was dead on the wire (built from this object).
+        p90Ms: Number.isFinite(m.p90Ms) ? m.p90Ms : null,
         circuitTripped: isCircuitOpen(metricsStore, providerId, m.modelId), ...stats };
     }).sort((a, b) => Number(a.circuitTripped) - Number(b.circuitTripped) || a.chainIndex - b.chainIndex);
   }

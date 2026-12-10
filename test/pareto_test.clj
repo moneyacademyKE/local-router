@@ -474,3 +474,24 @@
           "Fast healthy provider should beat 25s straggler despite microscopic price delta")
       (is (= "p-slow" (:secondProvider res))))))
 
+;; rankCandidates rebuilds each member from a field whitelist, so anything the
+;; ranking attached must be carried explicitly. p90Ms was not: attemptTimeoutFor
+;; read null on EVERY served request and fell back to the flat 25s default,
+;; while the diagnostics payload (built from the snapshot) showed it as live.
+(deftest test-p90-survives-candidate-ranking
+  (testing "A measured p90 reaches the served candidate instead of dying in the whitelist"
+    (let [res (run-node-eval
+               "import { rankCandidates } from './src/router/pareto.js';
+                import { createPriceCache } from './src/router/pricing.js';
+                import { createMetricsStore } from './src/router/metrics.js';
+                const priceCache = createPriceCache([]);
+                const metricsStore = createMetricsStore();
+                const autoSnapshot = { models: [
+                  { modelId: 'cb/deepseek-v4.1-flash', score: 32, prompt: 0.002, completion: 0.01, p90Ms: 12522 },
+                  { modelId: 'grok/grok-4.7', score: 40, prompt: 0.003, completion: 0.02, p90Ms: null }
+                ] };
+                const cands = rankCandidates({ model: 'infered/auto-plus', priceCache, metricsStore, autoSnapshot });
+                console.log(JSON.stringify(cands.map(c => ({ p90: c.p90Ms === undefined ? 'MISSING' : c.p90Ms }))));")]
+      (is (= 12522 (:p90 (first res))) "a measured member carries its p90 to the attempt")
+      (is (nil? (:p90 (second res))) "an unmeasured member stays null, not undefined"))))
+
