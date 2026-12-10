@@ -383,8 +383,11 @@ export default {
           }));
           return jsonResponse({
             error: {
-              message: result.error || `No candidate providers found under current constraints for: ${requestedModel}`,
+              message: result.error || (maxFallbackPrice !== null
+                ? `No candidate at or below the requested max_price of ${maxFallbackPrice} per million output tokens for: ${requestedModel}`
+                : `No candidate providers found under current constraints for: ${requestedModel}`),
               type: result.attempts === 0 ? "invalid_request_error" : "provider_error",
+              maxPrice: maxFallbackPrice,
               failovers: result.failoverErrors
             }
           }, result.status || (result.attempts === 0 ? 400 : 502));

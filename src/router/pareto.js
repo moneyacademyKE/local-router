@@ -183,8 +183,15 @@ function rankOrderedBudgetCascade({
   const startIdx = startAtModel ? resolved.indexOf(startAtModel) : -1;
   const chain = startIdx > 0 ? resolved.slice(startIdx) : resolved;
 
+  // A caller-declared max_price is a CEILING, not a first preference (audit P7,
+  // 2026-12-10). The ladder used to be [cap, Infinity], so a request could be
+  // served by a model above the caller's own cap while the decision row
+  // recorded that cap as if it had been honoured — the caller was told a
+  // number that was never enforced. A cap with nothing under it now returns no
+  // candidates, which the 503 names as priced-out, instead of quietly spending
+  // past the limit. A caller who wants best-effort simply does not set a cap.
   const ladder = maxFallbackPrice !== null
-    ? [maxFallbackPrice, Infinity]
+    ? [maxFallbackPrice]
     : DEFAULT_BUDGET_LADDER;
 
   for (let level = 0; level < ladder.length; level++) {
