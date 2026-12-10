@@ -36,6 +36,7 @@ import { streamUsage, finalizeUsage, USAGE_NEEDLE } from "./usage.js";
 import { createUsageRelay } from "./usagecost.js";
 import { attemptTimeoutFor } from "./timeout.js";
 import { repairBodyFor } from "./repair.js";
+import { readFirstUpstreamChunk, readWithStall, STALL_TIMEOUT_MS } from "./upstream-read.js";
 
 const DEFAULT_TIMEOUT_MS = 25000;
 export const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 15000;
@@ -52,45 +53,6 @@ const MAX_FIRST_CHUNK_BYTES = 1 * 1024 * 1024;
 const MAX_SSE_EVENT_CHARS = 1 * 1024 * 1024;
 const ERROR_NEEDLE = '{"error":{';
 const DONE_FRAME = "data: [DONE]\n\n";
-
-async function readFirstUpstreamChunk(reader, signal, deadlineMs) {
-  if (signal && signal.aborted) {
-    return { ok: false, reason: "Client disconnected", clientGone: true };
-  }
-  let timer;
-  try {
-    const result = await Promise.race([
-      reader.read(),
-      new Promise((resolve) => { timer = setTimeout(() => resolve({ timeout: true }), deadlineMs); })
-    ]);
-    if (timer) clearTimeout(timer);
-    if (result.timeout) {
-      return { ok: false, reason: "Upstream sent no bytes within the deadline", clientGone: false };
-    }
-    if (result.done) {
-      return { ok: false, reason: "Upstream stream ended before sending any bytes", clientGone: false };
-    }
-    const chunk = result.value;
-    if (chunk.byteLength > MAX_FIRST_CHUNK_BYTES) {
-      return { ok: false, reason: "Upstream first chunk exceeded the size limit", clientGone: false };
-    }
-    // A stream whose first bytes are already [DONE] is an empty completion,
-    // not a usable candidate — fail over like any other miss.
-    const head = new TextDecoder().decode(chunk.slice(0, 4096));
-    if (head.includes("[DONE]") && !windowHasCompletionToken(head)) {
-      return { ok: false, reason: "Upstream stream completed without any content tokens", clientGone: false };
-    }
-    return { ok: true, buffered: [chunk] };
-  } catch (err) {
-    if (timer) clearTimeout(timer);
-    const clientGone = Boolean(signal && signal.aborted);
-    return {
-      ok: false,
-      reason: clientGone ? "Client disconnected" : "Upstream stream errored before first byte",
-      clientGone
-    };
-  }
-}
 
 export async function openUpstreamStream({
   candidate, requestBody, apiKey, fetchFn, baseUrl,
@@ -180,7 +142,9 @@ export function executeStreamingWithSplice({
   baseUrl = "https://api.inferhub.dev/v1", timeoutMs = DEFAULT_TIMEOUT_MS,
   firstByteTimeoutMs = DEFAULT_FIRST_BYTE_TIMEOUT_MS, requestSignal = null,
   preCommitBudgetMs = DEFAULT_PRE_COMMIT_BUDGET_MS,
-  onStreamOutcome = null, maxAttempts = 10
+  onStreamOutcome = null, maxAttempts = 10,
+  // Injectable so tests can pin the stall bound without waiting 30s for it.
+  stallTimeoutMs = STALL_TIMEOUT_MS
 }) {
   const clientTs = new TransformStream();
   const writer = clientTs.writable.getWriter();
@@ -385,10 +349,19 @@ export function executeStreamingWithSplice({
             state = await relay(chunk);
             if (state !== "continue") break;
           }
+          let stalled = false;
           while (state === "continue") {
-            const { done, value } = await opened.reader.read();
-            if (done) break;
-            state = await relay(value);
+            const next = await readWithStall(opened.reader, stallTimeoutMs);
+            if (next.stalled) { stalled = true; break; }
+            if (next.done) break;
+            state = await relay(next.value);
+          }
+          if (stalled) {
+            // Release the upstream instead of leaving a dead socket pinned open.
+            try { await opened.reader.cancel(); } catch {}
+            // Nothing committed yet: an ordinary miss, so the next candidate
+            // serves. Content already relayed: the client keeps what it got.
+            if (!contentSeen) candidateDied = true;
           }
           if (state === "continue") state = await relay(null, true);
           if (state === "dead" || state === "poisoned") candidateDied = true;

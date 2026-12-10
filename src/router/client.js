@@ -71,10 +71,13 @@ async function executeCandidateRequest({
       signal: controller.signal
     });
 
-    clearTimeout(timeoutId);
-
+    // The attempt deadline stays armed past the headers on purpose: fetch
+    // resolves when headers land, but a non-streaming answer arrives in the
+    // body. Clearing here left `response.json()` with no bound at all — the
+    // ledger held two such requests for 72 minutes (2026-12-10 audit P1).
     if (!response.ok) {
       const errText = await response.text().catch(() => "Unknown error");
+      clearTimeout(timeoutId);
       detachClientAbort();
       return {
         success: false,
@@ -85,6 +88,7 @@ async function executeCandidateRequest({
     }
 
     const json = await response.json();
+    clearTimeout(timeoutId);
     if ((json.choices || []).some(c => isCodexCreditRefusal(c?.message?.content))) {
       detachClientAbort();
       return { success: false, status: 403, error: "codex_credit_balance_exhausted", latencyMs: Date.now() - startTime };
@@ -126,7 +130,8 @@ export function executeWithFallback({
   preCommitBudgetMs = DEFAULT_PRE_COMMIT_BUDGET_MS,
   requestSignal = null,
   onStreamOutcome = null,
-  maxAttempts = 10
+  maxAttempts = 10,
+  stallTimeoutMs
 }) {
   return (async () => {
     if (!candidates || candidates.length === 0) {
@@ -139,7 +144,8 @@ export function executeWithFallback({
     if (requestBody && requestBody.stream) {
       return executeStreamingWithSplice({
         candidates, requestBody, apiKey, metricsStore, fetchFn, baseUrl,
-        timeoutMs, firstByteTimeoutMs, preCommitBudgetMs, requestSignal, onStreamOutcome, maxAttempts
+        timeoutMs, firstByteTimeoutMs, preCommitBudgetMs, requestSignal, onStreamOutcome, maxAttempts,
+        ...(stallTimeoutMs === undefined ? {} : { stallTimeoutMs })
       });
     }
 
