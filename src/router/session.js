@@ -2,10 +2,20 @@
  * Session Identity & Durable Model Pins
  *
  * Identity: an explicit X-Session-ID header always wins; otherwise a stable
- * fingerprint is derived from the conversation head (first user message).
- * D1 audit 2026-09-10: 17,738 of 17,754 decisions (99.91%) carried no session
- * id — without derivation, model pinning engaged for 0.1% of traffic. The
+ * fingerprint is derived from the conversation head (first user message) MIXED
+ * WITH the caller's network identity (client IP and user agent). D1 audit
+ * 2026-09-10: 17,738 of 17,754 decisions (99.91%) carried no session id —
+ * without derivation, model pinning engaged for 0.1% of traffic. The
  * fingerprint is a hash only: grouping key, never the text, never an auth token.
+ *
+ * Why the caller's identity is mixed in (2026-12-10 audit P4): a head-only
+ * fingerprint collides for every client that opens the same way. Two strangers
+ * both starting with "hi" hashed to ONE id, which was harmless while that id
+ * only carried a model pin — and stopped being harmless when the session
+ * breaker landed, because it now also carries a 429. The old comment here said
+ * collisions cost "a shared model pin, nothing more"; that stopped being true.
+ * Mixing IP and user agent keeps one client's turns together while separating
+ * strangers who happen to say the same first thing.
  *
  * Pins: L1 in-memory (cache.js, 15 min sliding) backed by L2 D1 (60 min sliding)
  * so a pin survives deploys and colo hops. Observability must never break
@@ -41,20 +51,36 @@ function conversationHead(messages) {
   return normalized.length > 0 ? normalized.slice(0, FINGERPRINT_HEAD_CHARS) : null;
 }
 
-export function fingerprintSessionId(messages) {
+/**
+ * @param messages      the request's conversation
+ * @param callerKey     optional caller identity (IP + user agent). When present
+ *                      it separates clients that share a conversation head, so
+ *                      the breaker refuses only the client that misbehaved.
+ */
+export function fingerprintSessionId(messages, callerKey = null) {
   const head = conversationHead(messages);
   if (!head) return null;
-  // Two independent djb2 passes (~64 bits): this is a grouping key, not a
-  // security boundary — collisions cost a shared model pin, nothing more.
-  const a = djb2(5381, head).toString(16).padStart(8, "0");
-  const b = djb2(52711, head).toString(16).padStart(8, "0");
+  const material = callerKey ? `${callerKey}\u0000${head}` : head;
+  // Two independent djb2 passes (~64 bits). With a caller key this is a
+  // grouping key for one client; without one it can only ever be best-effort,
+  // because identical content from different clients is indistinguishable.
+  const a = djb2(5381, material).toString(16).padStart(8, "0");
+  const b = djb2(52711, material).toString(16).padStart(8, "0");
   return `fp-${a}${b}`;
+}
+
+/** The caller's network identity, as Cloudflare reports it. */
+function callerKeyFrom(request) {
+  const ip = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For");
+  const ua = request.headers.get("User-Agent");
+  if (!ip && !ua) return null;
+  return `${ip || "?"}|${ua || "?"}`;
 }
 
 export function resolveSessionId(request, requestBody) {
   return request.headers.get("X-Session-ID")
       || request.headers.get("X-Session-Affinity")
-      || fingerprintSessionId(requestBody?.messages);
+      || fingerprintSessionId(requestBody?.messages, callerKeyFrom(request));
 }
 
 export async function getSessionPin(store, sessionId, env) {

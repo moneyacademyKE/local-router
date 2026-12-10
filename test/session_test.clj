@@ -51,6 +51,26 @@
       (is (clojure.string/starts-with? (:derived res) "fp-") "headerless request derives a fingerprint")
       (is (nil? (:nothing res)) "no header and no head -> no session id"))))
 
+(deftest test-same-opener-different-callers-get-different-ids
+  (testing "P4: two clients that both open with 'hi' must not share a session id"
+    (let [res (run-node-eval
+               "import { resolveSessionId } from './src/router/session.js';
+
+                const body = { messages: [{ role: 'user', content: 'hi' }] };
+                const alice = resolveSessionId(new Request('https://x', { headers: {
+                  'CF-Connecting-IP': '203.0.113.7', 'User-Agent': 'AliceClient/1.0' } }), body);
+                const aliceAgain = resolveSessionId(new Request('https://x', { headers: {
+                  'CF-Connecting-IP': '203.0.113.7', 'User-Agent': 'AliceClient/1.0' } }), body);
+                const bob = resolveSessionId(new Request('https://x', { headers: {
+                  'CF-Connecting-IP': '198.51.100.9', 'User-Agent': 'BobClient/2.0' } }), body);
+                const anonymous = resolveSessionId(new Request('https://x'), body);
+
+                console.log(JSON.stringify({ alice, aliceAgain, bob, anonymous }));")]
+      (is (= (:alice res) (:aliceAgain res)) "one client keeps its id across turns")
+      (is (not= (:alice res) (:bob res)) "identical openers from different callers do not collide")
+      (is (some? (:anonymous res)) "no network identity still derives something, best-effort"))))
+
+
 (deftest test-get-session-pin-d1-fallthrough
   (testing "memory hit skips D1; memory miss rehydrates from D1; stale/broken D1 degrades to null"
     (let [res (run-node-eval
