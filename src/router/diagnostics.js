@@ -111,7 +111,11 @@ export async function buildDiagnostics(env, db, now = Date.now(), metricsStore =
       }
       : { error: chainError },
     circuits: chain ? circuitState(chain.models || [], metricsStore) : null,
+    // A null health block used to be indistinguishable from "nothing measured
+    // yet" (audit P9). The diagnostics now say which it is: when the read
+    // failed, the ranking is off and everything downstream is in build order.
     health,
+    healthDegraded: health === null,
     failures: { classes, recent }
   };
 }

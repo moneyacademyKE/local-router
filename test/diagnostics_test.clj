@@ -143,3 +143,36 @@
         "no metrics store means unknown, never a guess")
     (is (= ["grok/grok-4.7" "ali/kimi-k3.1-pro"] (:attemptedOrder (:none res)))
         "with no circuit evidence the served order stands")))
+
+(deftest degraded-health-is-visible-not-silent
+  ;; Audit P9 (2026-12-10): a D1 read failure returned the unranked snapshot as
+  ;; if nothing had happened, so the chain quietly stopped ordering by measured
+  ;; health while every downstream report read the build order as the measured
+  ;; one. The payload now carries the degradation, and so does the diagnostics
+  ;; endpoint.
+  (let [res (run-node-eval
+             "import { buildAutoSnapshot, chainDiagnostics } from './src/router/auto.js';
+              import { MARKET_CHAINS } from './src/router/chains.js';
+
+              const model = (id, asksOut) => ({ id, supports_cache: true,
+                pricing: { asks_in: [0.1], asks_out: asksOut } });
+              const board = { models: [], fetchedAt: Date.now(), publishedAt: Date.now() };
+              const feed = { data: [model('zai/glm-5.4', [0.2]), model('grok/grok-4.7', [0.3])] };
+              const snapshot = buildAutoSnapshot(feed, Date.now(), undefined, board);
+
+              const healthy = chainDiagnostics(snapshot, MARKET_CHAINS['infered/auto']);
+              const degraded = chainDiagnostics(
+                { ...snapshot, healthDegraded: { reason: 'health_unavailable', at: Date.now() } },
+                MARKET_CHAINS['infered/auto']);
+
+              console.log(JSON.stringify({
+                healthy: healthy.health,
+                degraded: degraded.health,
+                warning: (degraded.warnings || []).find(w => w.includes('health unavailable')) || null,
+                healthyWarning: (healthy.warnings || []).find(w => w.includes('health unavailable')) || null
+              }));")]
+    (is (false? (get-in res [:healthy :degraded])) "a healthy chain says so explicitly")
+    (is (true? (get-in res [:degraded :degraded])) "a failed health read is marked, not swallowed")
+    (is (= "health_unavailable" (get-in res [:degraded :reason])))
+    (is (some? (:warning res)) "and it appears as a warning a report will print")
+    (is (nil? (:healthyWarning res)) "a healthy chain does not cry wolf")))

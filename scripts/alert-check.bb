@@ -125,6 +125,34 @@
           :else
           {:error (str "cloud API status " status)})))))
 
+;; ------------------------------------------------------- degraded-health probe
+;; The ledger check above catches a door that cannot be READ. This catches the
+;; other half (audit P9): a door that reads fine but whose health aggregation
+;; failed, so the chain it serves is in build order while still answering 200.
+;; A served chain that cannot rank should say so on the wire, and this asks it.
+
+(def local-base (or (System/getenv "ROUTER_LOCAL_URL") "http://127.0.0.1:8790"))
+(def cloud-base (or (System/getenv "ROUTER_CLOUD_URL")
+                    "https://infered-virtual-router.moneyacad.workers.dev"))
+
+(defn- health-degraded? [base]
+  (let [{:keys [status body]} @(hc/get (str base "/v1/auto")
+                                       {:as :text :timeout 12000})]
+    (cond
+      (not= 200 status) nil
+      :else
+      (let [parsed (try (json/parse-string body true) (catch Exception _ nil))
+            health (-> parsed :diagnostics :health)]
+        (when (true? (:degraded health))
+          (or (:reason health) "unknown"))))))
+
+(defn health-verdicts []
+  (keep (fn [[door base]]
+          (when-let [reason (health-degraded? base)]
+            (format "ALERT %s: chain health unavailable (%s) — serving BUILD order, not measured order"
+                    (name door) reason)))
+        {:local local-base :cloud cloud-base}))
+
 ;; ------------------------------------------------------------------- verdict
 
 (defn verdicts [door {:keys [decisions unserved breaker]}]
@@ -157,7 +185,10 @@
     (doseq [[door s] stats]
       (if-let [why (:error s)]
         (println (format "ALERT %s: ledger unreadable — %s" (name door) why))
-        (doseq [line (verdicts door s)] (println line)))))
+        (doseq [line (verdicts door s)] (println line))))
+    ;; Only when reading real doors: a fixture run is a ledger test.
+    (when-not (fixture-stats)
+      (doseq [line (health-verdicts)] (println line)))))
   (System/exit 0))
 
 (-main)

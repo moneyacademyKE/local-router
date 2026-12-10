@@ -10,8 +10,13 @@
 
 import { loadHealth, applyValueRanking } from "./health.js";
 import { AUTO_MODEL, MARKET_CHAINS, chainParameters } from "./chains.js";
+import { chainDiagnostics } from "./chain-report.js";
 import { familyKeys, intelligenceFor, intelligenceProvenance, loadIntelligence } from "./intelligence.js";
 import { versionPriors } from "./version-prior.js";
+
+// chainDiagnostics lives in chain-report.js now (P9 pushed auto.js past the
+// ceiling); re-exported so the module's public surface is unchanged.
+export { chainDiagnostics };
 
 export const AUTO_HOUR_MS = 60 * 60 * 1000;
 // Heartbeat cadence (owner directive 2026-11-11): measured availability and
@@ -355,87 +360,20 @@ async function withQuotaHealth(snapshot, db, hour, quotaRowId) {
 async function withValueOrder(snapshot, db, now, chain) {
   try {
     const health = await loadHealth(db, now);
-    return health ? applyValueRanking(snapshot, health, { reorder: chain.order === "value" }) : snapshot;
-  } catch { return snapshot; }
+    if (!health) {
+      // Visible, not silent (audit P9, 2026-12-10): a D1 read failure used to
+      // return the unranked snapshot as if nothing had happened, so the chain
+      // quietly stopped ordering by measured health and every downstream
+      // report read the build order as the measured one.
+      return { ...snapshot, healthDegraded: { reason: "health_unavailable", at: now } };
+    }
+    return applyValueRanking(snapshot, health, { reorder: chain.order === "value" });
+  } catch (err) {
+    return { ...snapshot, healthDegraded: {
+      reason: String(err?.message || "health_read_failed").slice(0, 120), at: now } };
+  }
 }
 
-/** One-glance explanation of the served chain: why it is this deep, who is
- * cooling, and what single price change would widen it. The router already
- * knew all of this — it just never said it, so every question about a short
- * chain needed a SQL session. Pure function of the snapshot: no I/O, no
- * secrets, nothing that can fail. */
-export function chainDiagnostics(snapshot, chain = MARKET_CHAINS[AUTO_MODEL]) {
-  const bid = chain.bid;
-  const models = Array.isArray(snapshot?.models) ? snapshot.models : [];
-  const excluded = Array.isArray(snapshot?.excluded) ? snapshot.excluded : [];
-  const gateCounts = {};
-  for (const e of excluded) {
-    const reason = e?.reason || "unknown";
-    gateCounts[reason] = (gateCounts[reason] || 0) + 1;
-  }
-  const lockedOut = excluded
-    .filter(e => e.reason === "over_cap" && Number.isFinite(e.ask))
-    .sort((a, b) => a.ask - b.ask);
-  const unlock = lockedOut.length
-    ? { modelId: lockedOut[0].modelId, ask: lockedOut[0].ask,
-      gap: Number((lockedOut[0].ask - bid).toFixed(6)) }
-    : null;
-  const cooling = models.filter(m => m.valueTier === "cooling").map(m => m.modelId);
-  const thin = models.filter(m => m.thinBook === true).map(m => m.modelId);
-  // Vendor demotions (owner directive 2026-12-04): the members whose relay
-  // is measured dead, and the relays responsible. Named so the head of the
-  // chain can be explained without a SQL session.
-  const vendorDemoted = models.filter(m => m.valueTier === "unreliable");
-  const deadVendors = [...new Set(vendorDemoted.map(m => m.vendor).filter(Boolean))];
-  const gates = Object.entries(gateCounts)
-    .map(([reason, n]) => `${n} ${reason}`).join(", ");
-  const warnings = [];
-  if (!models.length) {
-    warnings.push("chain is empty: nothing is buyable inside the output bid");
-  } else if (models.length < 3) {
-    warnings.push(`chain depth ${models.length} of ${models.length + excluded.length} ${chain.noun}s` +
-      (gates ? ` (${gates})` : ""));
-  }
-  if (models.length && !models.some(m => m.valueTier === "proven")) {
-    warnings.push("no proven member: every candidate is unproven, thin or cooling");
-  }
-  if (cooling.length) warnings.push(`cooling after a recent failure: ${cooling.join(", ")}`);
-  if (thin.length) warnings.push(`thin book, one in-cap seller: ${thin.join(", ")}`);
-  if (vendorDemoted.length) {
-    warnings.push(`${vendorDemoted.length} members demoted: their vendor is measured unreliable ` +
-      `(${deadVendors.join(", ")})`);
-  }
-  // A member that the gates dropped is the owner's business, not a silent
-  // omission: name it, and name why, in the same sentence. (A declared chain
-  // only: a discovered chain has no list for a model to be absent from.)
-  const servedIds = new Set(models.map(m => m.modelId));
-  const missing = (chain.members || []).map(m => m.id).filter(id => !servedIds.has(id));
-  if (missing.length) {
-    warnings.push(`${chain.noun} absent from the served chain: ${missing.join(", ")}` +
-      (gates ? ` (${gates})` : ""));
-  }
-  // A discovered chain also says what it could not rank: models quoted inside
-  // the bid with no published intelligence score. That is a gap in the
-  // record, not a fault of the market, and the cheapest are named so a score
-  // can be recorded deliberately rather than guessed.
-  const unscored = Array.isArray(snapshot?.unscored) ? snapshot.unscored : [];
-  if (unscored.length) {
-    warnings.push(`${unscored.length} models under the bid have no intelligence score and cannot be ranked: ` +
-      `${unscored.slice(0, 5).join(", ")}${unscored.length > 5 ? ", ..." : ""}`);
-  }
-  if (unlock) warnings.push(`raise the output bid to ${unlock.ask} to admit ${unlock.modelId}`);
-  const head = models[0] || null;
-  return { bid, chainDepth: models.length, gateCounts, thinBook: thin, cooling,
-    vendorDemotions: { members: vendorDemoted.map(m => m.modelId), vendors: deadVendors },
-    // Who decided this sequence. A declared chain says so; a value chain
-    // says the order was measured. Said explicitly so a report never has to
-    // infer whether an order was bought, declared, or found.
-    orderSource: chain.orderSource,
-    unscored: { count: unscored.length, cheapest: unscored.slice(0, 5) },
-    head: head ? { modelId: head.modelId, valueTier: head.valueTier,
-      valueScore: head.valueScore, measuredAttempts: head.measuredAttempts } : null,
-    unlock, warnings };
-}
 
 /**
  * Serves the current hour's D1 snapshot; the first call after each boundary
