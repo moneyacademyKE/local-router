@@ -205,26 +205,32 @@ export function buildAutoSnapshot(feed, now = Date.now(), chain = MARKET_CHAINS[
  * out of quota (429 over a dry book) demotes below every available member:
  * availability gates the head slot; it is not a score tie-break.
  *
- * A 403 is not a quota verdict and never demotes here (2026-12-13). An account
- * refusal is a property of the ACCOUNT, not of one member's sellers, and
- * health.js already judges it as current state with its own TTL. Demoting on
- * it as well meant a refusal that covered the whole account marked every
- * member saturated in one beat — a chain with no healthy member left, its
- * order meaningless, and no way to notice the account switching a model back
- * on. The probe still records the 403 on the member (it is evidence); it just
- * does not reorder on it. Absent, malformed, or stale quota data is a no-op,
- * never a demotion. */
+ * A 403 is a different verdict and gets a different treatment (2026-12-13):
+ * `model_disabled in your preferences` is the account saying it does not
+ * enable this model, so the member LEAVES the chain rather than waiting at the
+ * back of it — the owner's rule is that the chains filter to the models this
+ * account has enabled, and measured live 16 of the auto chain's first 20
+ * members answer 403, a dead tail eight times the size of the live one.
+ * Demoting them instead (the old rule) reordered a chain in which everything
+ * was dead; dropping them is what the probe was for.
+ *
+ * A chain is still never emptied: if every member is refused, the refusal is
+ * about the ACCOUNT (a bad key answers 403 everywhere), and serving the order
+ * with the refusal named beats serving nothing. Absent, malformed, or stale
+ * quota data is a no-op, never a demotion. */
 export function applyQuotaHealth(snapshot, quota) {
   const results = quota?.results;
   if (!results || typeof results !== "object" || Array.isArray(results)) return snapshot;
-  const unhealthy = (m) => results[m.modelId]?.status === "quota";
+  const statusOf = (m) => results[m.modelId]?.status;
   const decorate = (m) => {
     const r = results[m.modelId];
     return r ? { ...m, quota: r } : m;
   };
   const models = snapshot.models || [];
-  const demoted = models.filter(unhealthy).map(m => ({ ...decorate(m), saturated: true }));
-  const healthy = models.filter(m => !unhealthy(m)).map(decorate);
+  const live = models.filter(m => statusOf(m) !== "refused");
+  const kept = live.length ? live : models;
+  const demoted = kept.filter(m => statusOf(m) === "quota").map(m => ({ ...decorate(m), saturated: true }));
+  const healthy = kept.filter(m => statusOf(m) !== "quota").map(decorate);
   return { ...snapshot, models: [...healthy, ...demoted] };
 }
 

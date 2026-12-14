@@ -377,12 +377,12 @@
     (is (= "refused" (get-in res [:refused :status])))
     (is (= 0.95 (:fraction res)) "the threshold is explicit, not folklore")))
 
-(deftest an-account-refusal-does-not-empty-the-chain
-  ;; 2026-12-13: the probe classified a 403 as "refused" and demoted on it, so
-  ;; one account-wide refusal marked EVERY member saturated in a single beat —
-  ;; no healthy member left, the order meaningless. health.js already judges a
-  ;; refusal as current state with its own TTL; the probe records the 403 as
-  ;; evidence and does not reorder on it. A 429 over a dry book still demotes.
+(deftest a-refused-member-leaves-the-chain-but-never-empties-it
+  ;; 2026-12-13: `model_disabled in your preferences` is the account saying it
+  ;; does not enable the model, so the member leaves the chain — measured live,
+  ;; 16 of the auto chain's first 20 members answer 403. An all-refused chain is
+  ;; kept intact, because that refusal is about the ACCOUNT (a bad key answers
+  ;; 403 everywhere) and serving the order beats serving nothing.
   (let [res (run-node-eval
              "import * as auto from './src/router/auto.js';
               const snapshot = {models: [{modelId: 'a/x'}, {modelId: 'b/y'}, {modelId: 'c/z'}]};
@@ -393,14 +393,13 @@
               console.log(JSON.stringify({
                 refusedOrder: allRefused.models.map(m => m.modelId),
                 refusedSaturated: allRefused.models.filter(m => m.saturated).length,
-                recorded: allRefused.models[0].quota && allRefused.models[0].quota.status,
                 mixedOrder: mixed.models.map(m => m.modelId),
                 mixedSaturated: mixed.models.filter(m => m.saturated).map(m => m.modelId)}));")]
     (is (= ["a/x" "b/y" "c/z"] (:refusedOrder res))
-        "a refusal never reorders the chain: the account's verdict is not this member's")
+        "a chain whose every member is refused is kept: the refusal is the account's, not the chain's")
     (is (zero? (:refusedSaturated res)) "nothing is labeled saturated by a 403")
-    (is (= "refused" (:recorded res)) "the 403 still rides on the member as evidence")
-    (is (= ["b/y" "c/z" "a/x"] (:mixedOrder res)) "a dry book still demotes to the end")
+    (is (= ["c/z" "a/x"] (:mixedOrder res))
+        "the disabled member leaves the chain; the dry book demotes to the end")
     (is (= ["a/x"] (:mixedSaturated res)))))
 
 (deftest quota-probe-advances-through-the-whole-chain
