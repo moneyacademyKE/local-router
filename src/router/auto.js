@@ -24,8 +24,9 @@ export const AUTO_HOUR_MS = 60 * 60 * 1000;
 export const AUTO_HEARTBEAT_MS = 30 * 60 * 1000;
 export const AUTO_MAX_HEARTBEAT_MS = 35 * 60 * 1000;
 // One probe is one upstream subrequest, and a scheduled invocation dies at 50
-// of them. A discovered chain can hold far more members than that, so the
-// battery measures the head it will actually try, not the whole book.
+// of them. A discovered chain can hold far more members than that, so one
+// battery measures QUOTA_PROBE_CAP of them and the next battery measures the
+// ones it did not reach: the cap is a ROTATION, not a headlock (2026-12-13).
 export const QUOTA_PROBE_CAP = 12;
 
 // Cache economics (owner rule 2026-11-11; measured live on the marketplace:
@@ -200,17 +201,23 @@ export function buildAutoSnapshot(feed, now = Date.now(), chain = MARKET_CHAINS[
 
 /** Seller-quota health (owner rule 2026-11-11): the feed publishes no quota
  * data — pricing carries only asks — so availability is MEASURED: a tiny
- * probe per member classifies the live answer. A member whose sellers are out
- * of quota (429) or refused (403) demotes below every available member:
- * availability gates the head slot; it is not a score tie-break. Absent,
- * malformed, or stale quota data is a no-op, never a demotion. */
+ * probe per member classifies the live answer. A member whose OWN sellers are
+ * out of quota (429 over a dry book) demotes below every available member:
+ * availability gates the head slot; it is not a score tie-break.
+ *
+ * A 403 is not a quota verdict and never demotes here (2026-12-13). An account
+ * refusal is a property of the ACCOUNT, not of one member's sellers, and
+ * health.js already judges it as current state with its own TTL. Demoting on
+ * it as well meant a refusal that covered the whole account marked every
+ * member saturated in one beat — a chain with no healthy member left, its
+ * order meaningless, and no way to notice the account switching a model back
+ * on. The probe still records the 403 on the member (it is evidence); it just
+ * does not reorder on it. Absent, malformed, or stale quota data is a no-op,
+ * never a demotion. */
 export function applyQuotaHealth(snapshot, quota) {
   const results = quota?.results;
   if (!results || typeof results !== "object" || Array.isArray(results)) return snapshot;
-  const unhealthy = (m) => {
-    const status = results[m.modelId]?.status;
-    return status === "quota" || status === "refused";
-  };
+  const unhealthy = (m) => results[m.modelId]?.status === "quota";
   const decorate = (m) => {
     const r = results[m.modelId];
     return r ? { ...m, quota: r } : m;
@@ -265,16 +272,51 @@ export function classifyQuotaProbe(status, message) {
   return { status: "unknown" };
 }
 
+/** Which members this battery measures: those never probed first, then the
+ * stalest, chain order breaking ties. A cap of 12 against a 21-member chain is
+ * a ROTATION, not a headlock. Slicing the market-order head meant members 13+
+ * were never measured at all — the chain could carry twelve verdicts and nine
+ * unknowns for as long as it lived, and a never-tried member is exactly what
+ * the order then leads with (owner 2026-12-13: rank the models that actually
+ * serve, which first means finding out which ones those are). Never-probed
+ * members go first so the whole book is covered within two beats — the hour a
+ * served quota verdict is allowed to be stale. */
+export function quotaProbeOrder(members, previousResults = {}) {
+  const lastAt = (m) => {
+    const at = previousResults?.[m.modelId]?.probedAt;
+    return Number.isFinite(at) ? at : null;
+  };
+  return members
+    .map((member, index) => ({ member, index, at: lastAt(member) }))
+    .sort((a, b) => (a.at === null ? 0 : 1) - (b.at === null ? 0 : 1) ||
+      (a.at ?? 0) - (b.at ?? 0) || a.index - b.index)
+    .slice(0, QUOTA_PROBE_CAP)
+    .map(x => x.member);
+}
+
+/** The quota book already recorded for a chain, or null. A read failure is a
+ * cold book, never a failed beat. */
+async function readQuotaPayload(db, rowId) {
+  try {
+    const row = await readSnapshot(db, rowId);
+    return row?.payload ? JSON.parse(row.payload) : null;
+  } catch { return null; }
+}
+
 /** Measures seller quota: one tiny completion (max_tokens 8) per member,
  * fired every 30 minutes by the scheduled handler. 200 = ok, 403 = refused,
  * 429 = capacity pressure (demotes only when THIS model's sellers are all out),
  * anything else = unknown — a network flake never demotes. Probes carry the
  * output bid header so measurement can never overspend. Persists best-effort to
- * the chain's quota row; the returned payload is the truth either way. */
+ * the chain's quota row, CUMULATIVELY: each beat adds its verdicts to the ones
+ * already on record and drops members that have left the chain, so the payload
+ * is a book of the whole chain rather than one window of its head. The returned
+ * payload is the truth either way. */
 export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date.now(), chain = MARKET_CHAINS[AUTO_MODEL]) {
   const baseUrl = env?.INFERHUB_BASE_URL || "https://api.inferhub.dev/v1";
+  const prior = await readQuotaPayload(env?.ROUTING_DB, chain.quotaRowId);
   const results = {};
-  const probed = members.slice(0, QUOTA_PROBE_CAP);
+  const probed = quotaProbeOrder(members, prior?.results);
   for (const member of probed) {
     const started = Date.now();
     let outcome = { status: "unknown" };
@@ -292,10 +334,16 @@ export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date
       try { message = (await response.json())?.error?.message || ""; } catch { /* body is evidence, not a requirement */ }
       outcome = classifyQuotaProbe(response.status, message);
     } catch { outcome = { status: "unknown" }; }
-    results[member.modelId] = { ...outcome, ms: Date.now() - started };
+    results[member.modelId] = { ...outcome, ms: Date.now() - started, probedAt: now };
   }
   const hour = Math.floor(now / AUTO_HOUR_MS);
-  const payload = { hour, probedAt: now, results };
+  // Cumulative book: this beat's verdicts land on top of the recorded ones, and
+  // a member that left the chain leaves with them. Without the carry-over the
+  // rotation above would measure the tail and then forget it on the next beat,
+  // and the chain would still serve nine unknowns.
+  const current = new Set(members.map(m => m.modelId));
+  const carried = Object.entries(prior?.results || {}).filter(([modelId]) => current.has(modelId));
+  const payload = { hour, probedAt: now, results: { ...Object.fromEntries(carried), ...results } };
   try {
     await env?.ROUTING_DB?.prepare(
       `INSERT INTO auto_chain_snapshot (id, hour, payload) VALUES ('${chain.quotaRowId}', ?1, ?2) ` +

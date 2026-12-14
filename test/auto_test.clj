@@ -376,3 +376,83 @@
     (is (= "ok" (get-in res [:ok :status])))
     (is (= "refused" (get-in res [:refused :status])))
     (is (= 0.95 (:fraction res)) "the threshold is explicit, not folklore")))
+
+(deftest an-account-refusal-does-not-empty-the-chain
+  ;; 2026-12-13: the probe classified a 403 as "refused" and demoted on it, so
+  ;; one account-wide refusal marked EVERY member saturated in a single beat —
+  ;; no healthy member left, the order meaningless. health.js already judges a
+  ;; refusal as current state with its own TTL; the probe records the 403 as
+  ;; evidence and does not reorder on it. A 429 over a dry book still demotes.
+  (let [res (run-node-eval
+             "import * as auto from './src/router/auto.js';
+              const snapshot = {models: [{modelId: 'a/x'}, {modelId: 'b/y'}, {modelId: 'c/z'}]};
+              const allRefused = auto.applyQuotaHealth(snapshot, {results: {
+                'a/x': {status: 'refused'}, 'b/y': {status: 'refused'}, 'c/z': {status: 'refused'}}});
+              const mixed = auto.applyQuotaHealth(snapshot, {results: {
+                'a/x': {status: 'quota'}, 'b/y': {status: 'refused'}}});
+              console.log(JSON.stringify({
+                refusedOrder: allRefused.models.map(m => m.modelId),
+                refusedSaturated: allRefused.models.filter(m => m.saturated).length,
+                recorded: allRefused.models[0].quota && allRefused.models[0].quota.status,
+                mixedOrder: mixed.models.map(m => m.modelId),
+                mixedSaturated: mixed.models.filter(m => m.saturated).map(m => m.modelId)}));")]
+    (is (= ["a/x" "b/y" "c/z"] (:refusedOrder res))
+        "a refusal never reorders the chain: the account's verdict is not this member's")
+    (is (zero? (:refusedSaturated res)) "nothing is labeled saturated by a 403")
+    (is (= "refused" (:recorded res)) "the 403 still rides on the member as evidence")
+    (is (= ["b/y" "c/z" "a/x"] (:mixedOrder res)) "a dry book still demotes to the end")
+    (is (= ["a/x"] (:mixedSaturated res)))))
+
+(deftest quota-probe-advances-through-the-whole-chain
+  ;; 2026-12-13: slice(0, QUOTA_PROBE_CAP) re-probed the same market-order head
+  ;; every heartbeat and never reached member 13 of a 20-member chain, so the
+  ;; chain served nine unknowns forever. Each beat now measures the members it
+  ;; has never measured (or measured longest ago) and carries the rest of the
+  ;; book forward.
+  (let [res (run-node-eval
+             "import * as auto from './src/router/auto.js';
+              const rows = {};
+              const db = {prepare(sql) { return {bind(...args) { return {
+                async first() {
+                  for (const id of Object.keys(rows)) if (sql.includes(`'${id}'`)) return rows[id];
+                  return null;
+                },
+                async run() { const at = sql.indexOf(\"VALUES ('\"); if (at >= 0) {
+                  const id = sql.slice(at + 9, sql.indexOf(\"'\", at + 9));
+                  rows[id] = {hour: args[0], payload: args[1]}; } },
+                async all() { return {results: []}; },
+                async batch() { return []; }
+              }; }}; }};
+              const env = {ROUTING_DB: db, INFERHUB_API_KEY: 'k', INFERHUB_BASE_URL: 'https://example.test/v1'};
+              const members = Array.from({length: 20}, (_, i) => ({modelId: 'm' + String(i).padStart(2, '0')}));
+              const chain = {quotaRowId: 'auto-quota', bid: 1};
+              const seen = [];
+              const fetchFn = async (url, opts) => { seen.push(JSON.parse(opts.body).model);
+                return new Response(JSON.stringify({choices: []}), {status: 200}); };
+              const first = await auto.probeQuotaHealth(env, members, fetchFn, 1000, chain);
+              const firstProbes = seen.splice(0);
+              const second = await auto.probeQuotaHealth(env, members, fetchFn, 2000, chain);
+              const secondProbes = seen.splice(0);
+              const book = JSON.parse(rows['auto-quota'].payload);
+              console.log(JSON.stringify({
+                firstProbes, secondProbes,
+                firstBook: Object.keys(first.results).length,
+                secondBook: Object.keys(second.results).length,
+                persisted: Object.keys(book.results).length,
+                persistedHour: book.hour,
+                rotated: auto.quotaProbeOrder(members,
+                  Object.fromEntries(members.map((m, i) => [m.modelId, {probedAt: i < 8 ? 5 : 1}])))
+                  .map(m => m.modelId)
+              }));")]
+    (is (= 12 (count (:firstProbes res))) "one beat is still capped at QUOTA_PROBE_CAP")
+    (is (= (mapv #(str "m" (format "%02d" %)) (range 12)) (:firstProbes res))
+        "a cold book measures the head of the chain first")
+    (is (= ["m12" "m13" "m14" "m15" "m16" "m17" "m18" "m19" "m00" "m01" "m02" "m03"]
+           (:secondProbes res))
+        "the next beat finishes the unmeasured tail, then refreshes the stalest head")
+    (is (= 12 (:firstBook res)))
+    (is (= 20 (:secondBook res)) "the payload is a book of the whole chain, not one window of its head")
+    (is (= 20 (:persisted res)) "the cumulative book is what gets persisted")
+    (is (zero? (:persistedHour res)))
+    (is (= (mapv #(str "m" (format "%02d" %)) (range 8 20)) (:rotated res))
+        "never-probed first, then stalest, chain order breaking ties")))
