@@ -448,3 +448,35 @@
         "the aged-out member comes back, but LAST — it may never lead the chain")
     (is (= "refused" (second (first (filter #(= "cb/aged" (first %)) (:tiers res))))))
     (is (= true (:agedOut (first (:refused res)))))))
+
+(deftest a-vendors-verdict-does-not-overrule-a-members-own-answer
+  ;; 2026-12-13: the vendor tier is a PRIOR; a member that answered is its own
+  ;; EVIDENCE. With only the prior gating, one success on a member whose relay
+  ;; was measured unreliable still tiered "unreliable" — below members nobody
+  ;; had ever tried — and the chain then led with its unknowns instead of the
+  ;; model that had actually served.
+  (let [res (run-node-eval
+             "import { applyValueRanking } from './src/router/health.js';
+              const snapshot = {models: [
+                {modelId: 'cb/answered', score: 60, effectiveBlended: 0.2},
+                {modelId: 'cb/untried', score: 60, effectiveBlended: 0.2},
+                {modelId: 'cb/dead', score: 60, effectiveBlended: 0.2}
+              ]};
+              const health = {windowHours: 24, computedAt: 1,
+                fleet: {ok: 10, fail: 5, rate: 0.667, fastestMs: 4000},
+                vendors: {cb: {tier: 'unreliable', attempts: 10, rate: 0.1}},
+                models: {
+                  'cb/answered': {ok: 1, fail: 0, rate: 1, refused: 0, avgMs: 4000},
+                  'cb/dead': {ok: 0, fail: 4, rate: 0, refused: 0, avgMs: null}
+                }};
+              const out = applyValueRanking(snapshot, health);
+              console.log(JSON.stringify({
+                order: out.models.map(m => m.modelId),
+                tiers: out.models.map(m => [m.modelId, m.valueTier])
+              }));")]
+    (is (= "proven" (second (first (filter #(= "cb/answered" (first %)) (:tiers res)))))
+        "a member that answered keeps its own verdict; the prior speaks only for the untried")
+    (is (= "unreliable" (second (first (filter #(= "cb/untried" (first %)) (:tiers res)))))
+        "a never-tried member under an unreliable relay is still demoted by the prior")
+    (is (= ["cb/answered" "cb/untried" "cb/dead"] (:order res))
+        "the member with its own answer leads; the disproven member stays last")))

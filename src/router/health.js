@@ -334,6 +334,16 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
     // see that — each of its models looks merely untested. A member whose
     // vendor is measured unreliable is demoted, unless the member itself is
     // disproven: that is the stronger verdict and it stands.
+    //
+    // A vendor tier is a PRIOR and a member's own answer is EVIDENCE, so the
+    // prior only speaks for a member that has never answered (2026-12-13).
+    // Without the `ok === 0` floor, one success on a member whose vendor
+    // happened to be measured unreliable still left it tiered "unreliable" —
+    // below members that had never been tried at all — which is how an auto
+    // chain ends up leading with its unknowns (owner: the chain must rank the
+    // models that actually serve). A member with a strong record already
+    // escaped this; a member with one or two answers did not, and one answer
+    // is still the member's own evidence about itself.
     const vendor = vendorOf(m.modelId);
     const vs = vendor ? vendorStats[vendor] : null;
     const vTier = vs?.tier || null;
@@ -362,7 +372,7 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
     const refusalAgedOut = verdict.agedOut;
     const valueTier = accountRefused || refusalAgedOut ? "refused"
       : ownTier === "disproven" ? "disproven"
-        : vTier === "unreliable" && !strongRecord ? "unreliable" : ownTier;
+        : vTier === "unreliable" && !strongRecord && ok === 0 ? "unreliable" : ownTier;
     return { ...m, thinBook: thin, reliability: round(reliability), speed: round(speed),
       valueScore: score === null ? null : round((score * reliability * speed) / cost),
       measuredAttempts: attempts, cooling, stalled, streak, valueTier,
