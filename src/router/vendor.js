@@ -18,6 +18,8 @@
  *   - failures spread over at least VENDOR_MIN_FAILED_MODELS DISTINCT
  *     models (one broken model is not a broken relay);
  *   - a raw success rate at or below VENDOR_UNRELIABLE_RATE.
+ * Account refusals (403) are excluded from the measurement: the account's
+ * own preference switch is not the relay's failure.
  * Below those floors the vendor is unknown and nothing is demoted.
  *
  * The alternative we rejected: a hand-kept exclusion list of dead relays.
@@ -72,7 +74,15 @@ export async function aggregateVendors(db, window = "-7 days") {
       "SELECT CASE WHEN instr(model, '/') > 0 THEN substr(model, 1, instr(model, '/') - 1) END AS vendor, " +
       "SUM(ok) AS ok, COUNT(*) AS attempts, " +
       "COUNT(DISTINCT CASE WHEN ok = 0 THEN model END) AS failed_models " +
-      "FROM routing_attempts WHERE ts >= datetime('now', ?1) GROUP BY vendor"
+      "FROM routing_attempts WHERE ts >= datetime('now', ?1) " +
+      // An account-level 403 ("model disabled in your preferences", or an
+      // auth rejection) is a decision about the ACCOUNT, not about the relay
+      // behind the model. Counting it against the relay condemned seventeen
+      // relays on an account that had switched most of its models off — and
+      // it sank the members those relays carried that still answered, below
+      // members nobody had ever tried. A relay is only convicted by the
+      // failures it caused itself.
+      "AND (status IS NULL OR status <> 403) GROUP BY vendor"
     ).bind(window).all();
     const vendors = {};
     for (const r of res?.results || []) {

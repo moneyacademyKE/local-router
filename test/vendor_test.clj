@@ -189,3 +189,33 @@
     (is (nil? (get-in res [:cb :tier])) "a relay that answers is not convicted")
     (is (= 28 (get-in res [:cmc :failedModels])))
     (is (= 0.786 (get-in res [:cb :rate])))))
+
+(deftest an-account-refusal-does-not-convict-the-relay
+  ;; The account switched two of a relay's models off; the relay itself is
+  ;; fine. Counting those 403s against the relay convicted it on the
+  ;; account's own preferences — and that sank the members that relay
+  ;; carried and that still answered, below members nobody had ever tried.
+  ;; A relay is convicted by the failures it caused itself.
+  (let [res (run-node-eval
+             "import { DatabaseSync } from 'node:sqlite';
+              import { aggregateVendors } from './src/router/vendor.js';
+              const db = new DatabaseSync(':memory:');
+              db.exec('CREATE TABLE routing_attempts (id INTEGER PRIMARY KEY, model TEXT, ok INTEGER, status INTEGER, ts TEXT)');
+              const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+              const ins = db.prepare('INSERT INTO routing_attempts (model, ok, status, ts) VALUES (?, ?, ?, ?)');
+              for (let i = 0; i < 10; i++) ins.run('cb/disabled-a', 0, 403, now);
+              for (let i = 0; i < 10; i++) ins.run('cb/disabled-b', 0, 403, now);
+              for (let i = 0; i < 2; i++) ins.run('cb/live-model', 1, null, now);
+              for (let i = 0; i < 4; i++) ins.run('cmc/dead-a', 0, 500, now);
+              for (let i = 0; i < 4; i++) ins.run('cmc/dead-b', 0, 500, now);
+              const wrapped = { prepare(sql) { const st = db.prepare(sql); return {
+                bind: (...args) => ({ all: async () => ({ results: st.all(...args) }) }) }; } };
+              const vendors = await aggregateVendors(wrapped);
+              console.log(JSON.stringify(vendors));")]
+    (is (= 2 (get-in res [:cb :attempts]))
+        "the account's own refusals are not the relay's failures — only its real attempts count")
+    (is (nil? (get-in res [:cb :tier]))
+        "so the relay is not convicted by the account's preference switch")
+    (is (= 2 (get-in res [:cb :ok])))
+    (is (= "unreliable" (get-in res [:cmc :tier]))
+        "a relay that really is failing is still convicted")))

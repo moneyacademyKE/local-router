@@ -115,3 +115,77 @@
       (is (= "live/glm" (:servedBy res)))
       (is (= 2 (:fetches res)) "node ns-a2 must be SKIPPED: one 403 poisons the whole model — 3 fetches means it wasn't")
       (is (= 2 (:attempts res)) "1 refused attempt + 1 successful serve"))))
+
+;; The account refuses a model when the gateway answers 403 "model disabled
+;; in your preferences". That is a decision about the ACCOUNT, not about the
+;; model or the relay behind it — and it is a decision about NOW. A verdict
+;; spread over the whole window reads yesterday's successes, keeps the model
+;; at the head of the chain, and burns an attempt per request relearning the
+;; same thing. These tests pin the verdict, its expiry, and the message the
+;; owner sees when a whole chain is refused.
+
+(deftest test-trailing-refusal-run-is-measured-from-the-newest-attempt
+  (testing "the refusal run ends where the account answered again"
+    (let [res (run-node-eval
+               "import { trailingRefusalStreak } from './src/router/refusal.js';
+                const rows = [{status: 403}, {status: 403}, {status: 200}, {status: 403}, {status: 403}];
+                console.log(JSON.stringify({
+                  two: trailingRefusalStreak(rows),
+                  one: trailingRefusalStreak([{status: 403}, {status: 200}]),
+                  none: trailingRefusalStreak([{status: 200}]),
+                  empty: trailingRefusalStreak([])
+                }));")]
+      (is (= 2 (:two res)))
+      (is (= 1 (:one res)))
+      (is (= 0 (:none res)))
+      (is (= 0 (:empty res))))))
+
+(deftest test-refusal-is-a-verdict-about-now-not-about-the-window
+  (testing "yesterday's successes do not buy a model a free pass"
+    (let [res (run-node-eval
+               "import { refusalVerdict, REFUSAL_TTL_MS } from './src/router/refusal.js';
+                console.log(JSON.stringify({
+                  fresh: refusalVerdict({refusedCount: 40, ok: 2736, refusalStreak: 4, refusalAgeMs: 60000}),
+                  stale: refusalVerdict({refusedCount: 40, ok: 2736, refusalStreak: 4, refusalAgeMs: 14400000}),
+                  oneOnly: refusalVerdict({refusedCount: 1, ok: 10, refusalStreak: 1, refusalAgeMs: 1000}),
+                  never: refusalVerdict({refusedCount: 2, ok: 0, refusalStreak: 2, refusalAgeMs: 14400000}),
+                  ttl: REFUSAL_TTL_MS
+                }));")]
+      (is (true? (get-in res [:fresh :refused]))
+          "a model that answered 2736 times and refuses four times running IS refused now")
+      (is (false? (get-in res [:fresh :agedOut])))
+      (is (false? (get-in res [:stale :refused]))
+          "a stale refusal lets the member back in — a skipped member is never tried, so its evidence stops moving")
+      (is (true? (get-in res [:stale :agedOut])))
+      (is (false? (get-in res [:oneOnly :refused])) "one refusal is an anecdote")
+      (is (true? (get-in res [:never :refused]))
+          "a door that never answered at all has no older success to age out of")
+      (is (= 1800000 (:ttl res))))))
+
+(deftest test-chain-refused-by-the-account-says-so
+  (testing "the owner-facing failure names the CAUSE and the remedy"
+    (let [res (run-node-eval
+               "import { classifyExhaustion } from './src/router/exhaustion.js';
+                const errors = [
+                  {status: 403, modelId: 'cb/deepseek-v4.1-flash'},
+                  {status: 403, modelId: 'cb/deepseek-v4.1-flash'},
+                  {status: 403, modelId: 'cp/cline-pass/glm-5.4'}
+                ];
+                console.log(JSON.stringify(classifyExhaustion({errors, attempts: 3, elapsedMs: 900, maxAttempts: 10})));")]
+      (is (= 503 (:status res)))
+      (is (= "account_refused" (:reason res)))
+      (is (re-find #"403" (:message res)))
+      (is (re-find #"Models & pricing" (:message res))
+          "the message carries the remedy, not just the verdict")
+      (is (re-find #"cb/deepseek-v4.1-flash" (:message res)) "and names the models it refused"))))
+
+(deftest test-mixed-failure-is-not-called-an-account-refusal
+  (testing "one 403 among timeouts is a chain that ran out of time, not a refused account"
+    (let [res (run-node-eval
+               "import { classifyExhaustion } from './src/router/exhaustion.js';
+                console.log(JSON.stringify({
+                  mixed: classifyExhaustion({errors: [{status: 403}, {status: 504}], attempts: 2, elapsedMs: 900}),
+                  timeouts: classifyExhaustion({errors: [{status: 504}, {status: 504}], attempts: 2, elapsedMs: 900})
+                }));")]
+      (is (not= "account_refused" (get-in res [:mixed :reason])))
+      (is (= 504 (get-in res [:timeouts :status]))))))

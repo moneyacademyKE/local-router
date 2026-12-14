@@ -17,6 +17,7 @@
  */
 
 import { aggregateVendors, vendorOf } from "./vendor.js";
+import { trailingRefusalStreak, refusalAgeMs, refusalVerdict, REFUSAL_TTL_MS } from "./refusal.js";
 
 export const HEALTH_WINDOW_HOURS = 24;
 // Laplace pseudo-observations: an unproven model is pulled toward the fleet's
@@ -155,8 +156,11 @@ export async function aggregateHealth(db, now = Date.now()) {
     }
   }
   // Newest attempts per model (id order — ts is second-granular, id is not).
+  // ts rides along because a refusal verdict is about NOW: how long ago the
+  // account last refused this model is what tells a live refusal from a
+  // stale one.
   const tail = await db.prepare(
-    "SELECT model, ok, status, error, rn FROM (SELECT model, ok, status, error, " +
+    "SELECT model, ok, status, error, ts, rn FROM (SELECT model, ok, status, error, ts, " +
     "ROW_NUMBER() OVER (PARTITION BY model ORDER BY id DESC) AS rn " +
     "FROM routing_attempts WHERE ts >= datetime('now', ?1)) WHERE rn <= 6"
   ).bind(window).all().catch(() => ({ results: [] }));
@@ -165,7 +169,7 @@ export async function aggregateHealth(db, now = Date.now()) {
     const rn = Number(t.rn);
     if (!tails.has(t.model)) tails.set(t.model, []);
     const list = tails.get(t.model);
-    list.push({ rn, ok: Number(t.ok), status: t.status, error: t.error });
+    list.push({ rn, ok: Number(t.ok), status: t.status, error: t.error, ts: t.ts });
   }
   for (const [model, list] of tails) {
     const m = models[model];
@@ -178,6 +182,10 @@ export async function aggregateHealth(db, now = Date.now()) {
     let streak = 0;
     while (streak < list.length && list[streak].ok === 0) streak += 1;
     m.streak = streak;
+    // The account's refusal, as current state: how many of the newest
+    // attempts are the same 403, and how long ago the last one was.
+    m.refusalStreak = trailingRefusalStreak(list);
+    m.refusalAgeMs = refusalAgeMs(list, now);
   }
   const fastest = Object.values(models)
     .map(m => m.avgMs).filter(v => Number.isFinite(v) && v > 0);
@@ -333,18 +341,33 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
       : attempts >= HEALTH_MIN_ATTEMPTS && ok === 0 ? "disproven"
         : cooling || stalled ? (strongRecord ? "cooling" : "stalled")
           : ok > 0 ? (thin ? "thin" : "proven") : "unproven";
-    // Account-refused: two or more 403s in the window and not a single answer.
-    // A model that answers once loses the mark immediately, so the door heals
-    // itself without a manual list — and because the evidence is that door's
-    // own ledger, a refusal on the cloud account never demotes a model locally.
-    const accountRefused = Number(h?.refused) >= 2 && ok === 0;
-    const valueTier = accountRefused ? "refused"
+    // Account-refused, as CURRENT STATE: the account's own 403 on the
+    // member's newest attempts, not a verdict spread over the whole window.
+    // The window rule stays as the floor (two 403s and this door never got a
+    // single answer — there is no older success to lean on), and because the
+    // evidence is that door's own ledger, a refusal on the cloud account
+    // never demotes a model locally.
+    const verdict = refusalVerdict({
+      refusedCount: Number(h?.refused) || 0,
+      ok,
+      refusalStreak: Number(h?.refusalStreak) || 0,
+      refusalAgeMs: h?.refusalAgeMs ?? null,
+      ttlMs: REFUSAL_TTL_MS
+    });
+    const accountRefused = verdict.refused;
+    // A refusal whose evidence has gone stale keeps the refused tier (last in
+    // the order) but stays in the chain as a last resort: a skipped member is
+    // never tried, so without this the chain could not notice an account
+    // switching a model back on.
+    const refusalAgedOut = verdict.agedOut;
+    const valueTier = accountRefused || refusalAgedOut ? "refused"
       : ownTier === "disproven" ? "disproven"
         : vTier === "unreliable" && !strongRecord ? "unreliable" : ownTier;
     return { ...m, thinBook: thin, reliability: round(reliability), speed: round(speed),
       valueScore: score === null ? null : round((score * reliability * speed) / cost),
       measuredAttempts: attempts, cooling, stalled, streak, valueTier,
-      accountRefused, refusedCount: Number(h?.refused) || 0,
+      accountRefused, refusalAgedOut, refusedCount: Number(h?.refused) || 0,
+      refusalStreak: Number(h?.refusalStreak) || 0,
       p90Ms: Number.isFinite(h?.p90Ms) ? h.p90Ms : null,
       p90Samples: Number.isFinite(h?.p90Samples) ? h.p90Samples : null,
       ...(vendor ? { vendor, vendorTier: vTier,
@@ -367,7 +390,10 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
   return { ...snapshot, health: { windowHours: health?.windowHours ?? null,
     fleetRate, fastestMs: health?.fleet?.fastestMs ?? null,
     computedAt: health?.computedAt ?? null, cooldownMs: HEALTH_COOLDOWN_MS,
+    refusalTtlMs: REFUSAL_TTL_MS,
     failureClasses: health?.fleet?.failureClasses ?? null,
-    refused: ranked.filter(m => m.accountRefused).map(m => ({ modelId: m.modelId, refusals: m.refusedCount })) },
+    refused: ranked.filter(m => m.accountRefused || m.refusalAgedOut).map(m => ({
+      modelId: m.modelId, refusals: m.refusedCount,
+      streak: m.refusalStreak, agedOut: Boolean(m.refusalAgedOut) })) },
     models: served };
 }

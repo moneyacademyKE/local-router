@@ -386,3 +386,65 @@
     (is (= ["b/strong-one-old-failure" "d/cleared-by-a-success"]
            (take 2 (:order res)))
         "the two healthy members hold the head; neither failing one may outrank them")))
+
+(deftest a-current-refusal-overs-yesterdays-successes
+  ;; The account switched a model off after it had answered two thousand
+  ;; times. A verdict spread over the whole window cannot see that: it reads
+  ;; yesterday's successes, keeps the model at the head of the chain, and
+  ;; every request spends an attempt to relearn the same thing. The newest
+  ;; attempts are the verdict.
+  (let [res (run-node-eval
+             "import { applyValueRanking } from './src/router/health.js';
+              const snapshot = {models: [
+                {modelId: 'cb/answered-then-refused', score: 60, effectiveBlended: 0.2},
+                {modelId: 'cb/still-serving', score: 40, effectiveBlended: 0.3}
+              ]};
+              const health = {windowHours: 24, computedAt: 1700000600000,
+                fleet: {ok: 200, fail: 4, rate: 0.98, fastestMs: 2000},
+                models: {
+                  'cb/answered-then-refused': {ok: 200, fail: 4, rate: 0.98, refused: 4, avgMs: 2000,
+                    refusalStreak: 4, refusalAgeMs: 60000},
+                  'cb/still-serving': {ok: 200, fail: 0, rate: 1, refused: 0, avgMs: 2000,
+                    refusalStreak: 0, refusalAgeMs: null}
+                }};
+              const out = applyValueRanking(snapshot, health);
+              console.log(JSON.stringify({
+                order: out.models.map(m => m.modelId),
+                refused: out.health.refused,
+                ttl: out.health.refusalTtlMs
+              }));")]
+    (is (= ["cb/still-serving"] (:order res))
+        "the member that now refuses leaves the served chain even though it answered 200 times in the window")
+    (is (= "cb/answered-then-refused" (:modelId (first (:refused res)))))
+    (is (= 4 (:streak (first (:refused res)))))
+    (is (= false (:agedOut (first (:refused res)))))
+    (is (= 1800000 (:ttl res)))))
+
+(deftest a-stale-refusal-returns-the-member-as-a-last-resort
+  ;; A skipped member is never tried, so its evidence stops moving — without
+  ;; an expiry the chain could not notice the account switching it back on.
+  ;; The member returns demoted: last in the order, never leading.
+  (let [res (run-node-eval
+             "import { applyValueRanking } from './src/router/health.js';
+              const snapshot = {models: [
+                {modelId: 'cb/aged', score: 60, effectiveBlended: 0.2},
+                {modelId: 'cb/live', score: 40, effectiveBlended: 0.3}
+              ]};
+              const health = {windowHours: 24, computedAt: 1700000600000,
+                fleet: {ok: 50, fail: 2, rate: 0.96, fastestMs: 2000},
+                models: {
+                  'cb/aged': {ok: 50, fail: 2, rate: 0.96, refused: 2, avgMs: 2000,
+                    refusalStreak: 2, refusalAgeMs: 4 * 60 * 60 * 1000},
+                  'cb/live': {ok: 50, fail: 0, rate: 1, refused: 0, avgMs: 2000,
+                    refusalStreak: 0, refusalAgeMs: null}
+                }};
+              const out = applyValueRanking(snapshot, health);
+              console.log(JSON.stringify({
+                order: out.models.map(m => m.modelId),
+                tiers: out.models.map(m => [m.modelId, m.valueTier]),
+                refused: out.health.refused
+              }));")]
+    (is (= ["cb/live" "cb/aged"] (:order res))
+        "the aged-out member comes back, but LAST — it may never lead the chain")
+    (is (= "refused" (second (first (filter #(= "cb/aged" (first %)) (:tiers res))))))
+    (is (= true (:agedOut (first (:refused res)))))))

@@ -14,7 +14,8 @@
  *   status 504 — the chain ran out of TIME (all timeouts, or the silence
  *                budget that bounds the silent chase)
  *   status 503 — the chain ran out of CANDIDATES (capacity, retry budget
- *                spent) or the account refuses the model (4xx)
+ *                spent), or the account refuses the model (4xx), or every
+ *                attempt was the same account-level 403
  */
 
 const TIMEOUT_STATUS = 504;
@@ -29,7 +30,23 @@ export function classifyExhaustion({
   maxAttempts = 0
 }) {
   const timedOutOnly = errors.length > 0 && errors.every((e) => e.status === TIMEOUT_STATUS);
+  // Every attempt answered the same account-level 403: the account refuses
+  // these models ("model disabled in your preferences"). That is a setting on
+  // the dashboard, not a dry book and not a timeout, and saying so is the
+  // difference between "come back later" and "switch the model back on".
+  const allRefused = errors.length > 0 && errors.every((e) => Number(e?.status) === 403);
 
+  if (allRefused) {
+    const models = [...new Set(errors.map((e) => e.modelId).filter(Boolean))];
+    return {
+      status: UNAVAILABLE_STATUS,
+      message: `Non-retryable upstream rejection: the account refuses every model tried ` +
+        `(${errors.length} × 403: model disabled in your preferences` +
+        `${models.length ? ` on ${models.slice(0, 3).join(", ")}${models.length > 3 ? ", …" : ""}` : ""}) — ` +
+        "re-enable them under Dashboard → Models & pricing.",
+      reason: "account_refused"
+    };
+  }
   if (nonRetryableOpen) {
     const lastStatus = errors[errors.length - 1]?.status || "4xx";
     return {
