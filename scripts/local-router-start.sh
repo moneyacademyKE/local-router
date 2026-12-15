@@ -28,4 +28,5 @@ if ! bunx wrangler@4.163.0 d1 migrations apply infered-routing --local --persist
   exit 1
 fi
 printf '%s local-router boot: migrations complete; starting wrangler\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" >> "$LOG"
-exec bunx wrangler@4.163.0 dev --port 8790 --test-scheduled --persist-to "$PERSIST_DIR"
+exec bunx wrangler@4.163.0 dev --ip 127.0.0.1 --port 8790 --test-scheduled --persist-to "$PERSIST_DIR" \
+  --var "AUTO_TOOL_QUALIFICATION:${INFERED_AUTO_TOOL_QUALIFICATION:-1}"

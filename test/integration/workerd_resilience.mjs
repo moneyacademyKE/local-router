@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { MARKET_CHAINS } from '../../src/router/chains.js';
+import { QUALIFICATION_PERIOD_MS } from '../../src/router/qualification.js';
+import { CANARY_MAX_TOKENS } from '../../src/router/tool-canary.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const area = await mkdtemp(join(tmpdir(), 'router-workerd-'));
@@ -14,6 +16,9 @@ const key = 'offline-fixture-key';
 const model = 'cx/gpt-6.1-terra';
 const peer = 'oai/gpt-6-luna';
 const chains = Object.values(MARKET_CHAINS);
+const qualification = process.argv.includes('--qualification');
+const budgetBid = Math.min(...chains.map(chain => chain.bid));
+const toolBids = [];
 const probesPerBeat = 2 * chains.length;
 let refused = false;
 let failLead = false;
@@ -33,6 +38,19 @@ const stub = createServer(async (req, res) => {
   const request = JSON.parse(Buffer.concat(chunks));
   if (![model, peer].includes(request.model) || !Number.isFinite(Number(req.headers['x-max-output-price']))) {
     res.writeHead(400).end('{}'); return;
+  }
+  if (request.max_tokens === CANARY_MAX_TOKENS && request.tools) {
+    toolBids.push([request.model, request.stream, Number(req.headers['x-max-output-price'])]);
+    const [, ticket, revision] = request.messages.at(-1).content.match(/ticket (AUTO-[a-f0-9]+), revision (\d+)/);
+    const calls = [{ index: 0, id: 'fixture-call', type: 'function', function: {
+      name: 'record_fixture', arguments: JSON.stringify({ticket, revision: Number(revision), dry_run: true})
+    }}];
+    const response = {model: request.model, choices: [{index: 0, finish_reason: 'tool_calls',
+      [request.stream ? 'delta' : 'message']: {tool_calls: calls}}]};
+    if (request.stream) res.writeHead(200, {'content-type': 'text/event-stream'})
+      .end(`data: ${JSON.stringify(response)}\n\ndata: [DONE]\n\n`);
+    else res.end(JSON.stringify(response));
+    return;
   }
   if (request.max_tokens === 8) {
     probes++;
@@ -66,7 +84,7 @@ await writeFile(main, `import router from ${JSON.stringify(join(root,'src/worker
   ? Promise.resolve(Response.json({ranking:[{name:'GPT-6 Luna',score:28}]}))
   : String(input).startsWith(${JSON.stringify(mockBase + '/')}) ? outgoing(input, init) : Promise.resolve(new Response(null, {status: 503}));\nexport default router;\n`);
 await writeFile(config, JSON.stringify({name:'router-resilience-fixture', main, compatibility_date:'2026-05-01',
-  vars:{INFERHUB_API_KEY:key, INFERHUB_BASE_URL:mockBase},
+  vars:{INFERHUB_API_KEY:key, INFERHUB_BASE_URL:mockBase, AUTO_TOOL_QUALIFICATION: qualification ? '1' : '0'},
   d1_databases:[{binding:'ROUTING_DB',database_name:'router-resilience-fixture',database_id:'00000000-0000-4000-8000-000000000001',migrations_dir:join(root,'migrations')}]}));
 const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: area, XDG_CONFIG_HOME:area, CI:'true', WRANGLER_SEND_METRICS:'false', CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:'false', NO_PROXY:'127.0.0.1,localhost' };
 const wr = (...args) => ['--no-install','wrangler@4.163.0',...args,'--config',config];
@@ -75,10 +93,16 @@ let dev, out;
 try {
   const migration = spawnSync('bunx',wr('d1','migrations','apply','ROUTING_DB','--local','--persist-to',persist),{cwd:area,env,encoding:'utf8',timeout:18000});
   assert.equal(migration.status,0,`${migration.stdout}\n${migration.stderr}\n${migration.error || ''}`);
-  // Synthetic history lives only in the temporary D1, never in the live ledger.
+  // Synthetic history lives only in the temporary D1. In scheduled mode only
+  // earlier idle canaries exist; there have been no routed requests.
   const rows = Array.from({length: 5}, () => `('infered/auto','${model}','inferhub-auto',1,200,1000)`).join(',');
-  const seed = spawnSync('bunx',wr('d1','execute','ROUTING_DB','--local','--persist-to',persist,'--command',
-    `INSERT INTO routing_attempts (requested_model,model,provider,ok,status,latency_ms) VALUES ${rows}`),
+  const tick = Math.floor(Date.now() / QUALIFICATION_PERIOD_MS);
+  const pairs = [tick - 2, tick - 1].map(i => ({at: i * QUALIFICATION_PERIOD_MS, ms: 1000}));
+  const payload = JSON.stringify({models: {[model]: {bid: budgetBid, lastTriedAt: pairs[1].at, pairs}}});
+  const sql = qualification
+    ? `INSERT INTO auto_chain_snapshot (id, hour, payload) VALUES ('auto-tool-qualification-v2', ${tick - 1}, '${payload}')`
+    : `INSERT INTO routing_attempts (requested_model,model,provider,ok,status,latency_ms) VALUES ${rows}`;
+  const seed = spawnSync('bunx',wr('d1','execute','ROUTING_DB','--local','--persist-to',persist,'--command',sql),
     {cwd:area,env,encoding:'utf8',timeout:18000});
   assert.equal(seed.status,0,`${seed.stdout}\n${seed.stderr}\n${seed.error || ''}`);
   out = await open(logPath,'w');
@@ -119,6 +143,12 @@ try {
   };
   await bench();
   await until(() => measured(model, 'ok'), 'all chains persist the first measurement');
+  if (qualification) {
+    await until(async () => (await inspect(chains[0]))[0]?.qualificationSource === 'scheduled-tool-canary',
+      'a scheduled tick must persist the third tool pair before any foreground traffic');
+    assert.deepEqual(toolBids, [[model, true, budgetBid], [model, false, budgetBid]]);
+    assert.equal(calls.length, 0);
+  }
   assert.equal(probes, probesPerBeat);
   assert.deepEqual([...successfulBids].map(Number).sort((a, b) => a - b), chains.map(chain => chain.bid).sort((a, b) => a - b));
   ready=await get('/v1/ready');
@@ -145,6 +175,10 @@ try {
   assert.equal(rescue.status, 200, await rescue.text());
   assert.deepEqual(calls.slice(2), [model, peer], 'a lead 503 tried Luna next');
   failLead = false;
+  if (qualification) {
+    await until(async () => (await inspect(chains[0]))[0]?.modelId === peer,
+      'a routed 503 must revoke the lead before the next qualification tick');
+  }
   refused = true;
   await bench();
   await until(async () => {
@@ -162,10 +196,26 @@ try {
   await bench();
   await until(() => measured(model, 'ok'), 'recovered model has a new successful probe in every book');
   assert.equal(probes, 3 * probesPerBeat, 'refused models remained in all three probe rotations');
-  console.log(`PASS workerd + isolated D1: live 200 / ready 503 cold → ready 200; qualified lead JSON/SSE 200 and 503 → Luna 200; refusal skipped → re-probed and restored; ${probes} loopback probes across all three bid caps`);
+  if (qualification) assert.equal(toolBids.length, 2, 'repeat cron calls in the same tick do not duplicate paid tool probes');
+  console.log(`PASS workerd + isolated D1${qualification ? ' (scheduled tool qualification)' : ''}: live 200 / ready 503 cold → ready 200; qualified lead JSON/SSE 200 and 503 → Luna 200; refusal skipped → re-probed and restored; ${probes} loopback quota probes across all three bid caps`);
 } catch (error) {
   console.error(error);
-  try { console.error((await readFile(logPath,'utf8')).slice(-4000)); } catch {}
+  if (qualification) {
+    console.error('Loopback probe inputs:', toolBids);
+    try {
+      const snapshot = await (await get('/v1/auto')).json();
+      console.error('Qualification fixture:', JSON.stringify({
+        summary: snapshot.qualification, models: snapshot.models?.map(m => ({
+          id: m.modelId, score: m.score, prompt: m.prompt, completion: m.completion,
+          quote: m.effectiveBlended, qualified: m.primaryQualified, source: m.qualificationSource
+        }))
+      }));
+    } catch {}
+  }
+  try {
+    const log = await readFile(logPath,'utf8');
+    console.error(log.split('\n').filter(line => !line.includes('GET /v1/auto')).slice(-32).join('\n'));
+  } catch {}
   process.exitCode=1;
 } finally {
   if (dev?.pid) { try { process.kill(-dev.pid,'SIGTERM'); } catch {} }

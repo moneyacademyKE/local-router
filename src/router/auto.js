@@ -16,6 +16,7 @@ import { versionPriors } from "./version-prior.js";
 import { untilAborted, withinDeadline } from "./deadline.js";
 import { readMarketModels, CATALOG_TIMEOUT_MS, ROUTING_READ_TIMEOUT_MS } from "./market-feed.js";
 import { loadCanaryEvidence, loadSnapshotRow, readSnapshot } from "./snapshot-store.js";
+import { applyToolQualification, qualificationEnabled, readQualification, runToolQualification } from "./qualification.js";
 
 // chainDiagnostics lives in chain-report.js now (P9 pushed auto.js past the
 // ceiling); re-exported so the module's public surface is unchanged.
@@ -71,7 +72,7 @@ export function isChainMember(chain, model) {
 
 // Use the same order for inspection and serving, after the effective bid and
 // circuit state are known. A reserve must be reachable inside the retry budget.
-export function orderAutoCandidates(models, chain, bid = chain.bid, circuitOpen = () => false) {
+export function orderAutoCandidates(models, chain, bid = chain.bid, circuitOpen = () => false, toolPolicy = false) {
   const ranked = models.filter(m => isChainMember(chain, m) &&
     (bid === null || (Number.isFinite(m.completion) && m.completion >= 0 && m.completion <= bid)))
     .sort((a, b) => Number(circuitOpen(a)) - Number(circuitOpen(b)));
@@ -79,8 +80,11 @@ export function orderAutoCandidates(models, chain, bid = chain.bid, circuitOpen 
   const available = m => !circuitOpen(m) && !m.saturated && !m.accountRefused &&
     !m.refusalAgedOut && !m.cooling && !m.stalled && m.quota?.status !== "refused" && m.quota?.status !== "quota";
   const reserve = ranked.find(m => m.modelId === AUTO_RESERVE_MODEL && available(m) && m.valueTier !== "disproven");
-  if (!reserve) return ranked;
-  const lead = ranked.find(m => m.modelId !== AUTO_RESERVE_MODEL && m.primaryQualified && available(m));
+  if (!toolPolicy && !reserve) return ranked;
+  const eligible = ranked.filter(m => m.modelId !== AUTO_RESERVE_MODEL && available(m) &&
+    (toolPolicy ? m.toolQualification && (bid ?? chain.bid) >= m.toolQualification.maxOutputPrice : m.primaryQualified));
+  if (toolPolicy) eligible.sort((a, b) => b.toolQualification.value - a.toolQualification.value);
+  const lead = eligible[0];
   return [...[lead, reserve].filter(Boolean), ...ranked.filter(m => m !== lead && m !== reserve)];
 }
 
@@ -390,21 +394,19 @@ export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date
   return payload;
 }
 
-/** The 30-minute heartbeat, for every chain: make sure the hour's snapshot
- * exists, then measure seller quota. Chains run one after another on purpose
- * — each battery is a burst of upstream probes, and two at once would double
- * it. A chain that fails is logged and skipped: one dead book must not stop
- * the other from being measured. */
-export async function runHeartbeat(env, now = Date.now()) {
+/** Refresh and measure each book in isolation, then qualify across lanes. */
+export async function runHeartbeat(env, now = Date.now(), fetchFn = fetch) {
+  const books = [];
   for (const chain of Object.values(MARKET_CHAINS)) {
     try {
-      const snapshot = await getMarketSnapshot(env, fetch, now, chain, {});
-      const ranked = await withValueOrder(snapshot, env.ROUTING_DB, now, chain);
-      await probeQuotaHealth(env, ranked.models, fetch, now, chain);
-    } catch (e) {
-      console.error(`heartbeat: ${chain.model} skipped:`, e?.message || e);
-    }
+      const snapshot = await getMarketSnapshot(env, fetchFn, now, chain, {});
+      const ranked = await withValueOrder(snapshot, env.ROUTING_DB, now, chain, undefined, null, true);
+      const quota = await probeQuotaHealth(env, ranked.models, fetchFn, now, chain);
+      books.push({ chain, snapshot, quota: freshQuota(quota, now) });
+    } catch { console.error(`heartbeat: ${chain.model} skipped (market or quota unavailable)`); }
   }
+  try { await runToolQualification(env, books, now, fetchFn); }
+  catch { console.error("heartbeat: tool qualification failed"); }
 }
 
 // Probe the eligible book, not the served view. Otherwise a refusal removes
@@ -446,7 +448,7 @@ function freshQuota(quota, now) {
  * measured order is the served order. A D1 read failure degrades to the
  * build order, never to a dead chain. Live failure still outranks the order
  * downstream: pareto.js pushes a circuit-tripped member to the back. */
-async function withValueOrder(snapshot, db, now, chain, signal, canaryEvidence = null) {
+async function withValueOrder(snapshot, db, now, chain, signal, canaryEvidence = null, includeRefused = false) {
   try {
     const [health, canaries] = await Promise.all([
       withinDeadline(ROUTING_READ_TIMEOUT_MS, signal, () => loadHealth(db, now)), canaryEvidence
@@ -458,39 +460,31 @@ async function withValueOrder(snapshot, db, now, chain, signal, canaryEvidence =
       // report read the build order as the measured one.
       return { ...snapshot, healthDegraded: { reason: "health_unavailable", at: now } };
     }
-    return applyValueRanking(snapshot, health, { reorder: chain.order === "value", now, canaries });
+    return applyValueRanking(snapshot, health, { reorder: chain.order === "value", now, canaries, includeRefused });
   } catch {
     return { ...snapshot, healthDegraded: { reason: "health_unavailable", at: now } };
   }
 }
 
-/**
- * Serves the current period's D1 snapshot; the first call after each boundary
- * refreshes it from the live feed. A failed refresh serves the last live
- * snapshot labeled `stale` instead of failing the chain — the per-attempt
- * output bid still enforces the ceiling, so staleness only ages the
- * ordering, never the limit. No snapshot at all fails closed. Never falls
- * back to seeded or official prices.
- *
- * Ordering layers, innermost first: the build order, the measured value
- * order (reliability/speed/cost — it re-sorts a value chain and only
- * annotates a declared one), and quota health last — a member whose sellers
- * are out of quota is demoted regardless of how good its value is.
- * Discovered lanes then choose an eligible lead and reserve. Diagnostics
- * ride on the result: they describe the chain, they never shape it.
- */
+/** Rank the last live book with current health and quota. A stale book
+ * retains fallbacks under the bid, but cannot authorize a tool promotion. */
 export async function getAutoSnapshot(env, fetchFn = fetch, now = Date.now(), chain = MARKET_CHAINS[AUTO_MODEL], options = {}) {
   const snapshot = await getMarketSnapshot(env, fetchFn, now, chain, options);
   const { signal } = options;
   const db = env.ROUTING_DB;
-  const canaries = chain.discover ? loadCanaryEvidence(db, signal) : Promise.resolve(null);
-  const [ranked, quota] = await Promise.all([
-    withValueOrder(snapshot, db, now, chain, signal, canaries),
-    readQuotaPayload(db, chain.quotaRowId, signal).catch(() => null)
+  const toolPolicy = chain.discover && qualificationEnabled(env);
+  const canaries = chain.discover && !toolPolicy ? loadCanaryEvidence(db, signal) : null;
+  const [ranked, quota, evidence] = await Promise.all([
+    withValueOrder(snapshot, db, now, chain, signal, canaries, toolPolicy),
+    readQuotaPayload(db, chain.quotaRowId, signal).catch(() => null),
+    toolPolicy ? readQualification(db, now, signal) : null
   ]);
   signal?.throwIfAborted();
-  const checked = applyQuotaHealth(ranked, freshQuota(quota, now));
-  const served = { ...checked, models: orderAutoCandidates(checked.models, chain, null) };
+  const quotaBook = freshQuota(quota, now);
+  const qualified = toolPolicy ? applyToolQualification(ranked, evidence, now, quotaBook) : ranked;
+  const usable = qualified.models.filter(m => !m.accountRefused);
+  const checked = applyQuotaHealth(usable.length ? { ...qualified, models: usable } : qualified, quotaBook);
+  const served = { ...checked, toolPolicy, models: orderAutoCandidates(checked.models, chain, null, undefined, toolPolicy) };
   return { ...served, declared: chain.members ? chain.members.map(m => m.id) : null,
     parameters: chainParameters(chain), diagnostics: chainDiagnostics(served, chain) };
 }

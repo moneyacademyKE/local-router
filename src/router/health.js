@@ -280,7 +280,7 @@ export async function loadHealth(db, now = Date.now()) {
  * says so); they just no longer decide who is first. Callers that own a
  * measured ordering — the cascade products — keep the default `reorder: true`.
  */
-export function applyValueRanking(snapshot, health, { reorder = true, now = Date.now(), canaries = null } = {}) {
+export function applyValueRanking(snapshot, health, { reorder = true, now = Date.now(), canaries = null, includeRefused = false } = {}) {
   const models = Array.isArray(snapshot?.models) ? snapshot.models : [];
   if (!models.length) return snapshot;
   const fleetRate = Number.isFinite(health?.fleet?.rate) ? health.fleet.rate : null;
@@ -386,7 +386,8 @@ export function applyValueRanking(snapshot, health, { reorder = true, now = Date
       !(h?.fail > 0) && streak === 0 && !cooling && !accountRefused && !refusalAgedOut;
     const primaryQualified = routedQualified || canaryQualified;
     const qualificationSource = routedQualified ? "routed" : canaryQualified ? "live-canary" : null;
-    return { ...m, thinBook: thin, reliability: round(reliability), speed: round(speed), primaryQualified, qualificationSource,
+    return { ...m, lastHealthFailureAt: h?.lastFailAt ?? null,
+      thinBook: thin, reliability: round(reliability), speed: round(speed), primaryQualified, qualificationSource,
       valueScore: score === null ? null : round((score * reliability * speed) / cost),
       measuredAttempts: attempts, cooling, stalled, streak, valueTier,
       accountRefused, refusalAgedOut, refusedCount: Number(h?.refused) || 0,
@@ -409,7 +410,7 @@ export function applyValueRanking(snapshot, health, { reorder = true, now = Date
   // Skipping never empties a chain — if every member is refused, they all stay
   // and the request fails with the real reason rather than "no candidates".
   const usable = ranked.filter(m => !m.accountRefused);
-  const served = usable.length ? usable : ranked;
+  const served = !includeRefused && usable.length ? usable : ranked;
   return { ...snapshot, health: { windowHours: health?.windowHours ?? null,
     fleetRate, fastestMs: health?.fleet?.fastestMs ?? null,
     computedAt: health?.computedAt ?? null, cooldownMs: HEALTH_COOLDOWN_MS,

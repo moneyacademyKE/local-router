@@ -243,7 +243,7 @@ export function rankCandidates({
     if (!Number.isFinite(bid) || bid < 0) return [];
     const providerId = "inferhub-auto";
     const circuitOpen = (m) => isCircuitOpen(metricsStore, providerId, m.modelId);
-    return orderAutoCandidates(autoSnapshot?.models || [], marketChain, bid, circuitOpen).map((m, i) => {
+    return orderAutoCandidates(autoSnapshot?.models || [], marketChain, bid, circuitOpen, autoSnapshot?.toolPolicy).map((m, i) => {
       const meta = getModelMetadata(m.modelId);
       const quote = { providerId, modelId: m.modelId, prompt: m.prompt,
         completion: m.completion, blendedPrice: m.prompt * 0.25 + m.completion * 0.75, priceSource: "spot" };
@@ -251,7 +251,8 @@ export function rankCandidates({
       return { providerId, modelId: m.modelId, quote, family: meta.family, tier: meta.tier,
         quality: meta.quality, blendedPrice: quote.blendedPrice, outputTokenPrice: m.completion,
         savingsPct: calculateSavingsPct(m.modelId, quote), isPrimary: i === 0, chainIndex: i,
-        escalationLevel: 0, budgetTier: bid, maxOutputPrice: bid,
+        escalationLevel: 0, budgetTier: bid,
+        maxOutputPrice: Math.min(bid, m.toolQualification?.maxOutputPrice ?? bid),
         // The candidate is rebuilt from a field whitelist, so anything the
         // ranking attached must be carried explicitly or it dies here. p90Ms
         // was missing: attemptTimeoutFor() saw null on EVERY served request and
