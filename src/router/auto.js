@@ -13,6 +13,9 @@ import { AUTO_MODEL, MARKET_CHAINS, chainParameters } from "./chains.js";
 import { chainDiagnostics } from "./chain-report.js";
 import { familyKeys, intelligenceFor, intelligenceProvenance, loadIntelligence } from "./intelligence.js";
 import { versionPriors } from "./version-prior.js";
+import { untilAborted, withinDeadline } from "./deadline.js";
+import { readMarketModels, CATALOG_TIMEOUT_MS, ROUTING_READ_TIMEOUT_MS } from "./market-feed.js";
+import { loadSnapshotRow, readSnapshot } from "./snapshot-store.js";
 
 // chainDiagnostics lives in chain-report.js now (P9 pushed auto.js past the
 // ceiling); re-exported so the module's public surface is unchanged.
@@ -46,7 +49,7 @@ export const CACHE_TOKEN_COST = 0.1;
  * follows the market. The D1 `hour` column holds this period's index for
  * every chain row, which is what keeps an older snapshot from overwriting a
  * newer one. */
-function snapshotPeriodMs(chain) {
+export function snapshotPeriodMs(chain) {
   return chain.ttlMs || AUTO_HOUR_MS;
 }
 
@@ -289,7 +292,8 @@ export function classifyQuotaProbe(status, message) {
  * served quota verdict is allowed to be stale. */
 export function quotaProbeOrder(members, previousResults = {}) {
   const lastAt = (m) => {
-    const at = previousResults?.[m.modelId]?.probedAt;
+    const probe = previousResults?.[m.modelId];
+    const at = probe?.attemptedAt ?? probe?.probedAt;
     return Number.isFinite(at) ? at : null;
   };
   return members
@@ -301,12 +305,13 @@ export function quotaProbeOrder(members, previousResults = {}) {
 }
 
 /** The quota book already recorded for a chain, or null. A read failure is a
- * cold book, never a failed beat. */
-async function readQuotaPayload(db, rowId) {
-  try {
-    const row = await readSnapshot(db, rowId);
-    return row?.payload ? JSON.parse(row.payload) : null;
-  } catch { return null; }
+ * soft miss for serving, but a heartbeat must not overwrite an unread book. */
+async function readQuotaPayload(db, rowId, signal) {
+  if (!db) return null;
+  const row = await withinDeadline(ROUTING_READ_TIMEOUT_MS, signal, () => readSnapshot(db, rowId));
+  if (!row?.payload) return null;
+  try { return { ...JSON.parse(row.payload), hour: Number(row.hour) }; }
+  catch { return null; } // Invalid persisted JSON has no verdicts to preserve.
 }
 
 /** Measures seller quota: one tiny completion (max_tokens 8) per member,
@@ -325,22 +330,29 @@ export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date
   const probed = quotaProbeOrder(members, prior?.results);
   for (const member of probed) {
     const started = Date.now();
-    let outcome = { status: "unknown" };
+    let status, message;
     try {
-      const response = await fetchFn(`${baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json",
-          Authorization: `Bearer ${env?.INFERHUB_API_KEY}`,
-          "x-max-output-price": String(chain.bid) },
-        body: JSON.stringify({ model: member.modelId, max_tokens: 8, stream: false,
-          messages: [{ role: "user", content: "Reply with OK" }] }),
-        signal: AbortSignal.timeout(20000)
+      await withinDeadline(20000, null, async signal => {
+        const response = await fetchFn(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json",
+            Authorization: `Bearer ${env?.INFERHUB_API_KEY}`,
+            "x-max-output-price": String(chain.bid) },
+          body: JSON.stringify({ model: member.modelId, max_tokens: 8, stream: false,
+            messages: [{ role: "user", content: "Reply with OK" }] }), signal
+        });
+        signal.throwIfAborted();
+        status = response.status;
+        if (status === 429) message = (await response.json())?.error?.message;
+        else void response.body?.cancel().catch(() => {});
       });
-      let message = "";
-      try { message = (await response.json())?.error?.message || ""; } catch { /* body is evidence, not a requirement */ }
-      outcome = classifyQuotaProbe(response.status, message);
-    } catch { outcome = { status: "unknown" }; }
-    results[member.modelId] = { ...outcome, ms: Date.now() - started, probedAt: now };
+    } catch { /* Missing diagnostics do not erase a status already received. */ }
+    const outcome = classifyQuotaProbe(status, message);
+    const known = prior?.results?.[member.modelId];
+    // A failed transport measurement is not proof of recovery. Keep its last
+    // verdict age, but move the probe to the back of the rotation.
+    results[member.modelId] = outcome.status === "unknown" && known?.status && known.status !== "unknown"
+      ? { ...known, attemptedAt: now } : { ...outcome, ms: Date.now() - started, probedAt: now };
   }
   const hour = Math.floor(now / AUTO_HOUR_MS);
   // Cumulative book: this beat's verdicts land on top of the recorded ones, and
@@ -351,15 +363,15 @@ export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date
   const carried = Object.entries(prior?.results || {}).filter(([modelId]) => current.has(modelId));
   const payload = { hour, probedAt: now, results: { ...Object.fromEntries(carried), ...results } };
   try {
-    await env?.ROUTING_DB?.prepare(
+    if (env?.ROUTING_DB) await withinDeadline(ROUTING_READ_TIMEOUT_MS, null, () => env.ROUTING_DB.prepare(
       `INSERT INTO auto_chain_snapshot (id, hour, payload) VALUES ('${chain.quotaRowId}', ?1, ?2) ` +
       "ON CONFLICT(id) DO UPDATE SET hour=excluded.hour, payload=excluded.payload"
-    ).bind(hour, JSON.stringify(payload)).run();
+    ).bind(hour, JSON.stringify(payload)).run());
     // No freshness guard on the quota row: the heartbeat writer is single and
     // sequential (scheduled handler only), so the newest probe battery is by
     // construction the freshest evidence. A same-hour guard would discard
     // every minute-32 fire (30-minute heartbeat, hourly row keys).
-  } catch { /* probe persistence is best-effort; the payload is the truth */ }
+  } catch { console.error(`heartbeat: ${chain.model} quota write failed`); }
   return payload;
 }
 
@@ -371,36 +383,44 @@ export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date
 export async function runHeartbeat(env, now = Date.now()) {
   for (const chain of Object.values(MARKET_CHAINS)) {
     try {
-      const snapshot = await getAutoSnapshot(env, fetch, now, chain);
-      await probeQuotaHealth(env, snapshot?.models || [], fetch, now, chain);
+      const snapshot = await getMarketSnapshot(env, fetch, now, chain, {});
+      const ranked = await withValueOrder(snapshot, env.ROUTING_DB, now, chain);
+      await probeQuotaHealth(env, ranked.models, fetch, now, chain);
     } catch (e) {
       console.error(`heartbeat: ${chain.model} skipped:`, e?.message || e);
     }
   }
 }
 
-async function readSnapshot(db, rowId) {
-  return db.prepare(`SELECT hour, payload FROM auto_chain_snapshot WHERE id = '${rowId}'`).bind().first();
+// Probe the eligible book, not the served view. Otherwise a refusal removes
+// the very member that needs another measurement to prove it has recovered.
+async function getMarketSnapshot(env, fetchFn, now, chain, options) {
+  if (!env?.ROUTING_DB || !env?.INFERHUB_API_KEY) throw new Error("Auto chain needs D1 and a live market key");
+  const period = periodOf(chain, now);
+  const baseUrl = env.INFERHUB_BASE_URL || "https://api.inferhub.dev/v1";
+  const row = await loadSnapshotRow(env.ROUTING_DB, chain.rowId, period, async signal => {
+    const { intelligenceTimeoutMs = 1500 } = options;
+    // Optional intelligence runs alongside the catalog, not in the remaining
+    // tail of its deadline. Reserve most of the refresh window for the book.
+    const [models, board] = await Promise.all([
+      readMarketModels(fetchFn, baseUrl, env.INFERHUB_API_KEY, signal),
+      chain.discover ? withinDeadline(Math.min(intelligenceTimeoutMs, (options.timeoutMs ?? CATALOG_TIMEOUT_MS) / 2), signal,
+        child => loadIntelligence(env, fetchFn, now, child)).catch(() => null) : null
+    ]);
+    return buildAutoSnapshot(models, now, chain, board);
+  }, options);
+  return { ...filterAutoSnapshotModels(JSON.parse(row.payload), chain), stale: Number(row.hour) < period };
 }
 
-function withStaleness(row, currentPeriod, chain) {
-  const snapshot = filterAutoSnapshotModels(JSON.parse(row.payload), chain);
-  return { ...snapshot, stale: Number(row.hour) < currentPeriod };
-}
-
-/** Applies measured quota health to a served snapshot. Quota data older than
- * one hour is ignored; any read failure is a no-op — health is an
- * enhancement, never a dependency of the chain. */
-async function withQuotaHealth(snapshot, db, hour, quotaRowId) {
-  try {
-    const row = await db.prepare(
-      `SELECT hour, payload FROM auto_chain_snapshot WHERE id = '${quotaRowId}'`
-    ).bind().first();
-    if (row && Number(row.hour) >= hour - 1) {
-      return applyQuotaHealth(snapshot, JSON.parse(row.payload));
-    }
-  } catch { /* degrade to market order, never block the chain */ }
-  return snapshot;
+function freshQuota(quota, now) {
+  if (!quota?.results || quota.hour < Math.floor(now / AUTO_HOUR_MS) - 1) return null;
+  const measured = ([, member]) => {
+    // Legacy entries lack a member timestamp. Use the row's timestamp or keep
+    // the original hour-bucket gate for older fixtures/rows without either.
+    const at = member?.probedAt ?? quota.probedAt;
+    return !Number.isFinite(at) || (at <= now && now - at <= AUTO_HOUR_MS);
+  };
+  return { results: Object.fromEntries(Object.entries(quota.results).filter(measured)) };
 }
 
 /** Annotates the chain with measured health: reliability, speed, value tier,
@@ -411,9 +431,9 @@ async function withQuotaHealth(snapshot, db, hour, quotaRowId) {
  * measured order is the served order. A D1 read failure degrades to the
  * build order, never to a dead chain. Live failure still outranks the order
  * downstream: pareto.js pushes a circuit-tripped member to the back. */
-async function withValueOrder(snapshot, db, now, chain) {
+async function withValueOrder(snapshot, db, now, chain, signal) {
   try {
-    const health = await loadHealth(db, now);
+    const health = await withinDeadline(ROUTING_READ_TIMEOUT_MS, signal, () => loadHealth(db, now));
     if (!health) {
       // Visible, not silent (audit P9, 2026-12-10): a D1 read failure used to
       // return the unranked snapshot as if nothing had happened, so the chain
@@ -422,15 +442,13 @@ async function withValueOrder(snapshot, db, now, chain) {
       return { ...snapshot, healthDegraded: { reason: "health_unavailable", at: now } };
     }
     return applyValueRanking(snapshot, health, { reorder: chain.order === "value" });
-  } catch (err) {
-    return { ...snapshot, healthDegraded: {
-      reason: String(err?.message || "health_read_failed").slice(0, 120), at: now } };
+  } catch {
+    return { ...snapshot, healthDegraded: { reason: "health_unavailable", at: now } };
   }
 }
 
-
 /**
- * Serves the current hour's D1 snapshot; the first call after each boundary
+ * Serves the current period's D1 snapshot; the first call after each boundary
  * refreshes it from the live feed. A failed refresh serves the last live
  * snapshot labeled `stale` instead of failing the chain — the per-attempt
  * output bid still enforces the ceiling, so staleness only ages the
@@ -443,43 +461,15 @@ async function withValueOrder(snapshot, db, now, chain) {
  * are out of quota is demoted regardless of how good its value is.
  * Diagnostics ride on the result: they describe the chain, they never shape it.
  */
-export async function getAutoSnapshot(env, fetchFn = fetch, now = Date.now(), chain = MARKET_CHAINS[AUTO_MODEL]) {
-  const db = env?.ROUTING_DB;
-  if (!db || !env?.INFERHUB_API_KEY) throw new Error("Auto chain needs D1 and a live market key");
-  const hour = Math.floor(now / AUTO_HOUR_MS);
-  // A snapshot is fresh for its chain's own period: the hour, or less for a
-  // chain that discovers its members.
-  const period = periodOf(chain, now);
-  const serve = async (row) => {
-    const snapshot = await withQuotaHealth(
-      await withValueOrder(withStaleness(row, period, chain), db, now, chain), db, hour, chain.quotaRowId);
-    // What the chain fixes, said by the live table rather than the stored row,
-    // so a reader can set it beside the order being served: a declared chain
-    // states its members, a discovered one its parameters.
-    return { ...snapshot, declared: chain.members ? chain.members.map(m => m.id) : null,
-      parameters: chainParameters(chain), diagnostics: chainDiagnostics(snapshot, chain) };
-  };
-  let row = await readSnapshot(db, chain.rowId);
-  if (row && Number(row.hour) === period) return serve(row);
-
-  const baseUrl = env.INFERHUB_BASE_URL || "https://api.inferhub.dev/v1";
-  try {
-    const response = await fetchFn(`${baseUrl}/models`, {
-      headers: { Authorization: `Bearer ${env.INFERHUB_API_KEY}` }
-    });
-    if (!response.ok) throw new Error(`Auto market refresh failed (${response.status})`);
-    const snapshot = buildAutoSnapshot(await response.json(), now, chain,
-      chain.discover ? await loadIntelligence(env, fetchFn, now) : null);
-    await db.prepare(
-      `INSERT INTO auto_chain_snapshot (id, hour, payload) VALUES ('${chain.rowId}', ?1, ?2) ` +
-      "ON CONFLICT(id) DO UPDATE SET hour=excluded.hour, payload=excluded.payload " +
-      "WHERE excluded.hour > auto_chain_snapshot.hour"
-    ).bind(period, JSON.stringify(snapshot)).run();
-    row = await readSnapshot(db, chain.rowId);
-  } catch (refreshError) {
-    if (!row) throw refreshError;
-    return serve(row);
-  }
-  if (!row) throw new Error("Auto snapshot is unavailable for this hour");
-  return serve(row);
+export async function getAutoSnapshot(env, fetchFn = fetch, now = Date.now(), chain = MARKET_CHAINS[AUTO_MODEL], options = {}) {
+  const snapshot = await getMarketSnapshot(env, fetchFn, now, chain, options);
+  const { signal } = options;
+  const db = env.ROUTING_DB;
+  const [ranked, quota] = await Promise.all([
+    withValueOrder(snapshot, db, now, chain, signal), readQuotaPayload(db, chain.quotaRowId, signal).catch(() => null)
+  ]);
+  signal?.throwIfAborted();
+  const served = applyQuotaHealth(ranked, freshQuota(quota, now));
+  return { ...served, declared: chain.members ? chain.members.map(m => m.id) : null,
+    parameters: chainParameters(chain), diagnostics: chainDiagnostics(served, chain) };
 }

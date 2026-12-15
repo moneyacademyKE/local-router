@@ -34,6 +34,8 @@
 
 import { getBreakerEntry, setBreakerEntry, clearBreakerEntry } from "./cache.js";
 import { jsonResponse, recordRoutingAnalytics } from "./telemetry.js";
+import { withinDeadline } from "./deadline.js";
+import { ROUTING_READ_TIMEOUT_MS } from "./market-feed.js";
 
 export const FAILURE_THRESHOLD = 3;
 export const BASE_COOLDOWN_MS = 60 * 1000;
@@ -91,20 +93,20 @@ function normalize(row) {
  * Read the breaker state for a session: L1 first, D1 on miss, null when
  * neither has anything (a session that has never failed).
  */
-export async function getBreakerState(store, sessionId, env) {
+export async function getBreakerState(store, sessionId, env, signal) {
   if (!sessionId) return null;
   const mem = getBreakerEntry(store, sessionId);
   if (mem) return mem;
   try {
     if (!env?.ROUTING_DB) return null;
-    const row = await env.ROUTING_DB
+    const row = await withinDeadline(ROUTING_READ_TIMEOUT_MS, signal, () => env.ROUTING_DB
       .prepare("SELECT consecutive_failures, trips, tripped_until FROM session_breakers WHERE session_id = ?1")
-      .bind(sessionId)
-      .first();
+      .bind(sessionId).first());
     const state = normalize(row);
     if (state) setBreakerEntry(store, sessionId, state);
     return state;
   } catch {
+    signal?.throwIfAborted();
     return null;
   }
 }
@@ -179,8 +181,9 @@ function persist(env, ctx, sessionId, state, nowMs) {
  * growing a breaker implementation inline (worker.js hit the 500-LOC lint
  * ceiling the moment the gate landed).
  */
-export async function breakerGate({ store, env, ctx, sessionId, requestedModel, budgetCap, requestStart }) {
-  const state = await getBreakerState(store, sessionId, env);
+export async function breakerGate({ store, env, ctx, sessionId, requestedModel, budgetCap, requestStart, signal }) {
+  const state = await getBreakerState(store, sessionId, env, signal);
+  signal?.throwIfAborted();
   const verdict = evaluateBreaker(state, Date.now());
   if (!verdict.open) return { state, refusal: null };
   // The refusal is cheap and visible: no ranking, no upstream fetch, one

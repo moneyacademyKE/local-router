@@ -8,6 +8,7 @@
  */
 
 import { windowHasCompletionToken } from "./sse.js";
+import { withinDeadline } from "./deadline.js";
 
 const MAX_FIRST_CHUNK_BYTES = 1 * 1024 * 1024;
 
@@ -22,14 +23,9 @@ export async function readFirstUpstreamChunk(reader, signal, deadlineMs) {
   if (signal && signal.aborted) {
     return { ok: false, reason: "Client disconnected", clientGone: true };
   }
-  let timer;
   try {
-    const result = await Promise.race([
-      reader.read(),
-      new Promise((resolve) => { timer = setTimeout(() => resolve({ timeout: true }), deadlineMs); })
-    ]);
-    if (timer) clearTimeout(timer);
-    if (result.timeout) {
+    const result = await readWithStall(reader, deadlineMs, signal);
+    if (result.stalled) {
       return { ok: false, reason: "Upstream sent no bytes within the deadline", clientGone: false };
     }
     if (result.done) {
@@ -47,7 +43,6 @@ export async function readFirstUpstreamChunk(reader, signal, deadlineMs) {
     }
     return { ok: true, buffered: [chunk] };
   } catch (err) {
-    if (timer) clearTimeout(timer);
     const clientGone = Boolean(signal && signal.aborted);
     return {
       ok: false,
@@ -62,14 +57,16 @@ export async function readFirstUpstreamChunk(reader, signal, deadlineMs) {
  * idle budget wins, so the relay can end the stream cleanly instead of holding
  * the client open until it gives up.
  */
-export async function readWithStall(reader, stallMs) {
-  let timer;
-  try {
-    return await Promise.race([
-      reader.read(),
-      new Promise((resolve) => { timer = setTimeout(() => resolve({ stalled: true }), stallMs); })
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
+export async function readWithStall(reader, stallMs, signal) {
+  try { return await withinDeadline(stallMs, signal, () => reader.read()); }
+  catch (error) {
+    if (!signal?.aborted && error?.name === "TimeoutError") return { stalled: true };
+    throw error;
   }
+}
+
+/** Headers are authoritative; slow error details must not burn the fallback window. */
+export async function readUpstreamError(response, signal) {
+  try { return await withinDeadline(250, signal, () => response.text()); }
+  catch { return "Upstream error body unavailable"; }
 }

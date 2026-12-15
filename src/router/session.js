@@ -23,6 +23,8 @@
  */
 
 import { getSessionAffinity, setSessionAffinity } from "./cache.js";
+import { withinDeadline } from "./deadline.js";
+import { ROUTING_READ_TIMEOUT_MS } from "./market-feed.js";
 
 const FINGERPRINT_HEAD_CHARS = 512;
 const PIN_TTL_MS = 1000 * 60 * 60;
@@ -83,20 +85,20 @@ export function resolveSessionId(request, requestBody) {
       || fingerprintSessionId(requestBody?.messages, callerKeyFrom(request));
 }
 
-export async function getSessionPin(store, sessionId, env) {
+export async function getSessionPin(store, sessionId, env, signal) {
   if (!sessionId) return null;
   const mem = getSessionAffinity(store, sessionId);
   if (mem) return { providerId: mem.providerId, modelId: mem.modelId };
   try {
     if (!env?.ROUTING_DB) return null;
-    const row = await env.ROUTING_DB
+    const row = await withinDeadline(ROUTING_READ_TIMEOUT_MS, signal, () => env.ROUTING_DB
       .prepare("SELECT provider, model, updated_at FROM session_pins WHERE session_id = ?1")
-      .bind(sessionId)
-      .first();
+      .bind(sessionId).first());
     if (!row || (Date.now() - row.updated_at) > PIN_TTL_MS) return null;
     setSessionAffinity(store, sessionId, row.provider, row.model); // rehydrate L1
     return { providerId: row.provider, modelId: row.model };
   } catch {
+    signal?.throwIfAborted();
     return null;
   }
 }

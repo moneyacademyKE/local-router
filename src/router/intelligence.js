@@ -23,6 +23,7 @@
  */
 
 import { TABLE } from "./chains.js";
+import { untilAborted, withinDeadline } from "./deadline.js";
 
 export const INTELLIGENCE_BOARD_URL = "https://models.fru.dev/api/boards/aa-intelligence";
 export const INTELLIGENCE_ROW_ID = "auto-intelligence";
@@ -235,23 +236,24 @@ export function intelligenceFromStored(payload) {
   return null;
 }
 
-async function readBoard(fetchFn, url) {
-  const response = await fetchFn(url, {
-    headers: { Accept: "application/json" }, signal: AbortSignal.timeout(8000)
+async function readBoard(fetchFn, url, signal) {
+  return withinDeadline(8000, signal, async child => {
+    const response = await fetchFn(url, { headers: { Accept: "application/json" }, signal: child });
+    child.throwIfAborted();
+    if (!response.ok) throw new Error(`Board refresh failed (${response.status})`);
+    return JSON.parse(await response.text());
   });
-  if (!response.ok) throw new Error(`Board refresh failed (${response.status})`);
-  return JSON.parse(await response.text());
 }
 
 /** The index is required. Each supporting board is optional: one dead source
  * drops out of the blend instead of emptying the chain. */
-async function freshIntelligence(fetchFn) {
-  const index = await readBoard(fetchFn, INTELLIGENCE_BOARD_URL);
+async function freshIntelligence(fetchFn, signal) {
+  const index = await readBoard(fetchFn, INTELLIGENCE_BOARD_URL, signal);
   const support = [];
   for (const [url, weight] of SUPPORTING_BOARDS) {
     try {
-      support.push({ url, weight, payload: await readBoard(fetchFn, url) });
-    } catch { /* this source sits out until the next read */ }
+      support.push({ url, weight, payload: await readBoard(fetchFn, url, signal) });
+    } catch { if (signal?.aborted) break; /* omit this supporting source */ }
   }
   const parsed = intelligenceFromBoards(index, support);
   if (!parsed) throw new Error("Intelligence board is empty or malformed");
@@ -262,28 +264,28 @@ async function freshIntelligence(fetchFn) {
  * that replaces it. A failed index read serves the last board read (`stale`),
  * and with no board at all returns `null` — the caller then ranks by the
  * recorded scores, so a third-party outage can empty nobody's chain. */
-export async function loadIntelligence(env, fetchFn = fetch, now = Date.now()) {
+export async function loadIntelligence(env, fetchFn = fetch, now = Date.now(), signal) {
   const db = env?.ROUTING_DB;
   const period = Math.floor(now / INTELLIGENCE_PERIOD_MS);
   let cached = null;
   if (db) {
     try {
-      const row = await db.prepare(
+      const row = await untilAborted(signal, () => db.prepare(
         `SELECT hour, payload FROM auto_chain_snapshot WHERE id = '${INTELLIGENCE_ROW_ID}'`
-      ).bind().first();
+      ).bind().first());
       cached = intelligenceFromStored(JSON.parse(row?.payload));
       if (cached && Number(row.hour) === period) return cached;
     } catch { /* an unreadable row is a cold start, never an error */ }
   }
   try {
-    const fresh = await freshIntelligence(fetchFn);
-    if (db) {
+    const fresh = await freshIntelligence(fetchFn, signal);
+    if (db && !signal?.aborted) {
       try {
-        await db.prepare(
+        await untilAborted(signal, () => db.prepare(
           `INSERT INTO auto_chain_snapshot (id, hour, payload) VALUES ('${INTELLIGENCE_ROW_ID}', ?1, ?2) ` +
           "ON CONFLICT(id) DO UPDATE SET hour=excluded.hour, payload=excluded.payload " +
           "WHERE excluded.hour > auto_chain_snapshot.hour"
-        ).bind(period, fresh.stored).run();
+        ).bind(period, fresh.stored).run());
       } catch { /* best-effort: the next rebuild simply reads again */ }
     }
     return fresh.parsed;

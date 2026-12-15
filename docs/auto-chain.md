@@ -134,6 +134,17 @@ For both JSON and SSE responses, a leading, complete `[Codex error: credit_balan
 
 The hourly market snapshot is unchanged. On top of it, a **30-minute heartbeat** (owner directive 2026-11-11) refreshes measured seller-quota health via the scheduled handler — both the launchd agent (`dev.moneyacad.infered.auto`, firing at minutes **2 and 32** of every hour) and the Cloudflare cron (`0,30 * * * *`). Each fire probes every roster member and persists results to the `auto-quota` row; demotion below available members applies immediately. Hourly market refresh, bucket keys, and the one-hour staleness window are intentionally unchanged — only the *measured* health signal cadence moved.
 
+## Recovery and readiness
+
+The heartbeat measures the eligible market snapshot **before** serving filters remove refused members. A recovered member can earn its way back into the serving order; measuring another member does not extend its old verdict. The probe cap and per-chain bids are unchanged. A transport failure is not a successful recheck.
+
+Catalog refresh is capped at five seconds (including headers, body, and snapshot write). On refresh failure, Auto can continue from the last stored market snapshot at the same hard bid, not seeded prices. Optional database metadata reads are bounded separately. The JSON/SSE fallback budget includes routing setup. In SSE, keepalives and role-only frames do not reset the deadline for the first answer or tool call; once content is relayed, the router does not replay the request on a different model.
+
+- `GET /v1/health`: process liveness. Keep the restart watchdog on this endpoint.
+- `GET /v1/ready`: read-only check of the database and stored market snapshots for all three Auto chains. It returns `503` for missing, invalid, empty, or too-old books and reports `fresh` or `aging` per usable book. Readiness tolerates the normal 30-minute heartbeat plus its grace period. A `200` does **not** prove that the upstream key or a seller can serve a completion now. A `503` is an alert, not a restart command.
+
+For a local, no-spend recovery check, run `node test/integration/workerd_resilience.mjs` with Bun and the pinned Wrangler 4.163.0 already available. It uses temporary SQLite-backed D1, disposable loopback ports, and a stub marketplace; it does not connect to InferHub.
+
 ## Operations
 
 1. Apply `migrations/0002_auto_chain.sql` before deploying the Worker.
