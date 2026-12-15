@@ -9,6 +9,7 @@ export const QUALIFICATION_PERIOD_MS = 30 * 60_000;
 export const QUALIFICATION_FRESH_MS = 6 * 60 * 60_000;
 export const QUALIFICATION_PAIRS = 3;
 export const QUALIFICATION_MIN_SCORE = 45;
+const ENABLEMENT_FRESH_MS = 2 * QUALIFICATION_PERIOD_MS; // One hour covers the usual probe rotation.
 const MAX_PROMPT_QUOTE = 3;
 const MAX_CANDIDATES = 2;
 const RETAIN_MS = 24 * 60 * 60_000;
@@ -93,9 +94,16 @@ export function applyToolQualification(snapshot, evidence, now, quotaBook) {
     }) };
 }
 
+// Serving may retain a verdict after an inconclusive retry; that can no longer
+// authorize tool spending. Require a successful probe at this lane's actual bid.
+function confirmedEnabled(probe, bid, now) {
+  return probe?.status === "ok" && probe.bid === bid && probe.attemptedAt == null &&
+    Number.isFinite(probe.probedAt) && probe.probedAt <= now && now - probe.probedAt <= ENABLEMENT_FRESH_MS;
+}
+
 // A model in all three lanes generates one pair, not three. Buy at the
-// tightest lane in which it is actually quoted; that evidence can't qualify
-// it under a tighter caller bid. A stale book does not authorize spending.
+// tightest fresh lane with both a quote and confirmed enablement; that evidence
+// can't qualify it under a tighter caller bid.
 export function selectQualificationCandidates(books, previous, now) {
   const cheapestLane = new Map();
   for (const { chain, snapshot, quota } of books) {
@@ -106,9 +114,8 @@ export function selectQualificationCandidates(books, previous, now) {
           !Number.isFinite(model.completion) || model.completion < 0 || model.completion > chain.bid ||
           !Number.isFinite(model.prompt) || model.prompt < 0 || model.prompt > MAX_PROMPT_QUOTE ||
           !Number.isFinite(model.effectiveBlended) || model.effectiveBlended < 0) continue;
-      const status = quota?.results?.[id]?.status;
-      if (status === "refused" || status === "quota" || cheapestLane.get(id)?.bid <= chain.bid) continue;
-      cheapestLane.set(id, { ...model, bid: chain.bid, quota: status });
+      if (!confirmedEnabled(quota?.results?.[id], chain.bid, now) || cheapestLane.get(id)?.bid <= chain.bid) continue;
+      cheapestLane.set(id, { ...model, bid: chain.bid });
     }
   }
   const candidates = [...cheapestLane.values()].map(m => {
@@ -118,7 +125,7 @@ export function selectQualificationCandidates(books, previous, now) {
     return { ...m, pairs: pairs.length, last: matching ? entry.lastTriedAt : null };
   });
   const oldestFirst = (a, b) => (a.last ?? -1) - (b.last ?? -1) ||
-    Number(b.quota === "ok") - Number(a.quota === "ok") || priceScore(b) - priceScore(a) ||
+    priceScore(b) - priceScore(a) ||
     a.modelId.localeCompare(b.modelId);
   const maintenance = candidates.filter(m => m.pairs >= QUALIFICATION_PAIRS).sort(oldestFirst);
   const exploration = candidates.filter(m => m.pairs < QUALIFICATION_PAIRS)

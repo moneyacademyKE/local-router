@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { orderAutoCandidates } from "../src/router/auto.js";
+import { AUTO_HOUR_MS, orderAutoCandidates, probeQuotaHealth } from "../src/router/auto.js";
 import { AUTO_RESERVE_MODEL, MARKET_CHAINS } from "../src/router/chains.js";
 import { createMetricsStore } from "../src/router/metrics.js";
 import { rankCandidates } from "../src/router/pareto.js";
@@ -18,7 +18,10 @@ const quote = (id, score = 57, prompt = 0.4, completion = 0.2) => ({ modelId: id
 const sol = quote("oai/gpt-6.2-sol");
 const astra = quote("az/gpt-6.2-astra", 59.9, 0.2, 0.12);
 const luna = quote(AUTO_RESERVE_MODEL, 28, 0.02, 0.01);
-const books = models => chains.map(chain => ({ chain, snapshot: { models } }));
+const enabled = (chain, at) => ({ status: "ok", bid: chain.bid, probedAt: at });
+const book = (chain, models, at) => ({ chain, snapshot: { models },
+  quota: { results: Object.fromEntries(models.map(m => [m.modelId, enabled(chain, at)])) } });
+const books = (models, at = now) => chains.map(chain => book(chain, models, at));
 
 function fixture(t) {
   const sql = new DatabaseSync(":memory:");
@@ -87,7 +90,7 @@ test("idle passes deduplicate all three lanes and concurrent ticks; only three i
   assert.deepEqual(await rank(env, [sol, luna], now), [luna.modelId, sol.modelId]);
   await runToolQualification(env, live, now + period, upstream);
   assert.equal((await rank(env, [sol, luna], now + period))[0], luna.modelId);
-  await runToolQualification(env, live, now + 2 * period, upstream);
+  await runToolQualification(env, books([sol, luna], now + 2 * period), now + 2 * period, upstream);
   assert.deepEqual(calls, [true, false, true, false, true, false]);
   const at = now + 2 * period;
   for (const chain of chains) assert.deepEqual(await rank(env, [luna, sol], at, chain), [sol.modelId, luna.modelId]);
@@ -105,11 +108,11 @@ test("idle passes deduplicate all three lanes and concurrent ticks; only three i
 
 test("a real Auto failure revokes earlier pairs; malformed and 429 probes reset; fresh pairs restore", async t => {
   const { env, record } = fixture(t);
-  const live = books([sol, luna]);
   let fault;
   const upstream = async (_, { body }) => typeof fault === "number" ? new Response(null, { status: fault }) :
     reply(JSON.parse(body), { bad: fault === "wrong tool arguments" });
-  for (let i = 0; i < 3; i++) await runToolQualification(env, live, now + i * period, upstream);
+  const qualify = i => runToolQualification(env, books([sol, luna], now + i * period), now + i * period, upstream);
+  for (let i = 0; i < 3; i++) await qualify(i);
   const failed = now + 2 * period + 2000;
   record(failed, 400); // Caller payload, not model health.
   record(failed, 503, "official"); // Different provider, not the tested path.
@@ -117,24 +120,24 @@ test("a real Auto failure revokes earlier pairs; malformed and 429 probes reset;
   record(failed, 503);
   assert.equal((await rank(env, [sol, luna], failed))[0], luna.modelId);
   for (let i = 3; i < 6; i++) {
-    await runToolQualification(env, live, now + i * period, upstream);
+    await qualify(i);
     assert.equal((await rank(env, [sol, luna], now + i * period))[0], i === 5 ? sol.modelId : luna.modelId);
   }
   fault = 402;
-  const paused = await runToolQualification(env, live, now + 6 * period, upstream);
+  const paused = await qualify(6);
   assert.equal(paused.paused, "http_402");
   assert.equal(paused.probes, 1);
   assert.equal((await rank(env, [sol, luna], now + 6 * period))[0], sol.modelId);
   fault = "wrong tool arguments";
-  const broken = await runToolQualification(env, live, now + 7 * period, upstream);
+  const broken = await qualify(7);
   assert.equal(broken.results[0].outcomes[0].verdict, "bad_tool_call");
   assert.equal((await rank(env, [sol, luna], now + 7 * period))[0], luna.modelId);
   fault = 429;
-  const limited = await runToolQualification(env, live, now + 8 * period, upstream);
+  const limited = await qualify(8);
   assert.equal(limited.results[0].outcomes[0].verdict, "http_429");
   assert.equal(limited.results[0].cleanPairs, 0);
   fault = null;
-  for (let i = 9; i < 12; i++) await runToolQualification(env, live, now + i * period, upstream);
+  for (let i = 9; i < 12; i++) await qualify(i);
   assert.equal((await rank(env, [sol, luna], now + 11 * period))[0], sol.modelId);
 });
 
@@ -142,18 +145,19 @@ test("selection explores and maintains inside the cheapest eligible bid; no spen
   const { env } = fixture(t);
   const expensive = quote("cx/gpt-6.2-sol", 57, 3.01);
   const outside = quote("oai/gpt-6.2-astra", 59.9, 0.1, 0.9);
-  const disabled = { results: { [sol.modelId]: { status: "refused" } } };
-  const selection = selectQualificationCandidates([
-    { chain: budget, snapshot: { models: [sol, astra, luna, expensive, outside] }, quota: disabled },
-    { chain: auto, snapshot: { models: [sol, astra, luna, expensive, outside] } },
-    { chain: plus, snapshot: { stale: true, models: [quote("cx/gpt-6.1-terra")] } }
-  ], {}, now);
+  const models = [sol, astra, luna, expensive, outside];
+  const budgetBook = book(budget, models, now);
+  budgetBook.quota.results[sol.modelId].status = "refused";
+  const staleBook = book(plus, [quote("cx/gpt-6.1-terra")], now);
+  staleBook.snapshot.stale = true;
+  const selection = selectQualificationCandidates([budgetBook, book(auto, models, now), staleBook], {}, now);
   assert.deepEqual(selection.map(m => [m.modelId, m.bid]), [[astra.modelId, budget.bid], [sol.modelId, auto.bid]]);
   assert.deepEqual(await runToolQualification(env, [], now, () => assert.fail("idle tick must not spend")),
     { at: now, tick: Math.floor(now / period), probes: 0, paused: null, results: [] });
   const observed = [];
   for (let i = 1; i <= 3; i++) {
-    const summary = await runToolQualification(env, books([luna, sol, astra]), now + i * period, async (_, { body }) => {
+    const at = now + i * period;
+    const summary = await runToolQualification(env, books([luna, sol, astra], at), at, async (_, { body }) => {
       const req = JSON.parse(body);
       observed.push(req.model);
       return reply(req);
@@ -168,6 +172,55 @@ test("selection explores and maintains inside the cheapest eligible bid; no spen
   const ranked = applyToolQualification({ models: [sol, astra, luna] }, evidence, at);
   assert.deepEqual(orderAutoCandidates(ranked.models, auto, auto.bid, undefined, true).map(m => m.modelId),
     [astra.modelId, luna.modelId, sol.modelId]);
+});
+
+test("tool selection requires fresh successful enablement at the exact lane bid", () => {
+  const ok = enabled(budget, now);
+  const cases = {
+    missing: undefined,
+    unmeasured: { status: "ok", bid: budget.bid },
+    legacy: { status: "ok", probedAt: now },
+    stale: { ...ok, probedAt: now - AUTO_HOUR_MS - 1 },
+    future: { ...ok, probedAt: now + 1 },
+    otherBid: { ...ok, bid: auto.bid },
+    refused: { ...ok, status: "refused" },
+    emptyBook: { ...ok, status: "quota" },
+    throttled: { ...ok, status: "capacity" },
+    unknown: { ...ok, status: "unknown" },
+    superseded: { ...ok, probedAt: now - period, attemptedAt: now }
+  };
+  const select = proof => selectQualificationCandidates([{ chain: budget, snapshot: { models: [sol] },
+    quota: { results: { [sol.modelId]: proof } } }], {}, now).map(m => [m.modelId, m.bid]);
+  for (const [label, proof] of Object.entries(cases)) assert.deepEqual(select(proof), [], label);
+  assert.deepEqual(select(ok), [[sol.modelId, budget.bid]]);
+  assert.deepEqual(select({ ...ok, probedAt: now - period }), [[sol.modelId, budget.bid]], "rotation can carry a fresh 200 forward");
+});
+
+test("scheduled tool spending follows the cheap probe through refusal, recovery and transport failure", async t => {
+  const { env } = fixture(t);
+  const calls = [];
+  let cheapStatus;
+  const upstream = async (_, { body, headers }) => {
+    const request = JSON.parse(body);
+    assert.equal(request.model, sol.modelId);
+    assert.equal(headers["x-max-output-price"], String(budget.bid));
+    if (request.max_tokens === 8) {
+      calls.push("cheap");
+      if (cheapStatus === null) throw new Error("upstream disconnected");
+      return new Response(null, { status: cheapStatus });
+    }
+    calls.push(request.stream ? "stream" : "json");
+    return reply(request);
+  };
+  for (const [i, [status, expected]] of [[403, 0], [200, 2], [null, 0], [429, 0], [200, 2]].entries()) {
+    cheapStatus = status;
+    const at = now + i * period;
+    const quota = await probeQuotaHealth(env, [sol], upstream, at, budget);
+    if (status === null) assert.equal(quota.results[sol.modelId].status, "ok", "serving still retains the prior verdict");
+    const summary = await runToolQualification(env, [{ chain: budget, snapshot: { models: [sol] }, quota }], at, upstream);
+    assert.equal(summary.probes, expected, `cheap status ${status}`);
+    assert.deepEqual(calls.splice(0), expected ? ["cheap", "stream", "json"] : ["cheap"]);
+  }
 });
 
 test("the canary rejects wrong relays, broken tool arguments, truncation, keepalives and oversized bodies", async t => {

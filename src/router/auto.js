@@ -371,7 +371,8 @@ export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date
     // A failed transport measurement is not proof of recovery. Keep its last
     // verdict age, but move the probe to the back of the rotation.
     results[member.modelId] = outcome.status === "unknown" && known?.status && known.status !== "unknown"
-      ? { ...known, attemptedAt: now } : { ...outcome, ms: Date.now() - started, probedAt: now };
+      ? { ...known, attemptedAt: now }
+      : { ...outcome, bid: chain.bid, ms: Date.now() - started, probedAt: now };
   }
   const hour = Math.floor(now / AUTO_HOUR_MS);
   // Cumulative book: this beat's verdicts land on top of the recorded ones, and
