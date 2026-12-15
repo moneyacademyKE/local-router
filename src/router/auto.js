@@ -9,13 +9,13 @@
  * thinBook (2026-11-18) — depth orders the chain, it does not ban supply. */
 
 import { loadHealth, applyValueRanking } from "./health.js";
-import { AUTO_MODEL, MARKET_CHAINS, chainParameters } from "./chains.js";
+import { AUTO_MODEL, AUTO_RESERVE_MODEL, MARKET_CHAINS, chainParameters } from "./chains.js";
 import { chainDiagnostics } from "./chain-report.js";
 import { familyKeys, intelligenceFor, intelligenceProvenance, loadIntelligence } from "./intelligence.js";
 import { versionPriors } from "./version-prior.js";
 import { untilAborted, withinDeadline } from "./deadline.js";
 import { readMarketModels, CATALOG_TIMEOUT_MS, ROUTING_READ_TIMEOUT_MS } from "./market-feed.js";
-import { loadSnapshotRow, readSnapshot } from "./snapshot-store.js";
+import { loadCanaryEvidence, loadSnapshotRow, readSnapshot } from "./snapshot-store.js";
 
 // chainDiagnostics lives in chain-report.js now (P9 pushed auto.js past the
 // ceiling); re-exported so the module's public surface is unchanged.
@@ -67,6 +67,21 @@ export function isChainMember(chain, model) {
   if (!chain.discover) return chain.members.some(m => m.id === model?.modelId);
   if (!Number.isFinite(model?.score)) return false;
   return !familyKeys(model.modelId).some(key => chain.exclude.includes(key));
+}
+
+// Use the same order for inspection and serving, after the effective bid and
+// circuit state are known. A reserve must be reachable inside the retry budget.
+export function orderAutoCandidates(models, chain, bid = chain.bid, circuitOpen = () => false) {
+  const ranked = models.filter(m => isChainMember(chain, m) &&
+    (bid === null || (Number.isFinite(m.completion) && m.completion >= 0 && m.completion <= bid)))
+    .sort((a, b) => Number(circuitOpen(a)) - Number(circuitOpen(b)));
+  if (!chain.discover) return ranked;
+  const available = m => !circuitOpen(m) && !m.saturated && !m.accountRefused &&
+    !m.refusalAgedOut && !m.cooling && !m.stalled && m.quota?.status !== "refused" && m.quota?.status !== "quota";
+  const reserve = ranked.find(m => m.modelId === AUTO_RESERVE_MODEL && available(m) && m.valueTier !== "disproven");
+  if (!reserve) return ranked;
+  const lead = ranked.find(m => m.modelId !== AUTO_RESERVE_MODEL && m.primaryQualified && available(m));
+  return [...[lead, reserve].filter(Boolean), ...ranked.filter(m => m !== lead && m !== reserve)];
 }
 
 /** Drops everything a persisted row names that the chain no longer admits: a
@@ -431,9 +446,11 @@ function freshQuota(quota, now) {
  * measured order is the served order. A D1 read failure degrades to the
  * build order, never to a dead chain. Live failure still outranks the order
  * downstream: pareto.js pushes a circuit-tripped member to the back. */
-async function withValueOrder(snapshot, db, now, chain, signal) {
+async function withValueOrder(snapshot, db, now, chain, signal, canaryEvidence = null) {
   try {
-    const health = await withinDeadline(ROUTING_READ_TIMEOUT_MS, signal, () => loadHealth(db, now));
+    const [health, canaries] = await Promise.all([
+      withinDeadline(ROUTING_READ_TIMEOUT_MS, signal, () => loadHealth(db, now)), canaryEvidence
+    ]);
     if (!health) {
       // Visible, not silent (audit P9, 2026-12-10): a D1 read failure used to
       // return the unranked snapshot as if nothing had happened, so the chain
@@ -441,7 +458,7 @@ async function withValueOrder(snapshot, db, now, chain, signal) {
       // report read the build order as the measured one.
       return { ...snapshot, healthDegraded: { reason: "health_unavailable", at: now } };
     }
-    return applyValueRanking(snapshot, health, { reorder: chain.order === "value" });
+    return applyValueRanking(snapshot, health, { reorder: chain.order === "value", now, canaries });
   } catch {
     return { ...snapshot, healthDegraded: { reason: "health_unavailable", at: now } };
   }
@@ -459,17 +476,21 @@ async function withValueOrder(snapshot, db, now, chain, signal) {
  * order (reliability/speed/cost — it re-sorts a value chain and only
  * annotates a declared one), and quota health last — a member whose sellers
  * are out of quota is demoted regardless of how good its value is.
- * Diagnostics ride on the result: they describe the chain, they never shape it.
+ * Discovered lanes then choose an eligible lead and reserve. Diagnostics
+ * ride on the result: they describe the chain, they never shape it.
  */
 export async function getAutoSnapshot(env, fetchFn = fetch, now = Date.now(), chain = MARKET_CHAINS[AUTO_MODEL], options = {}) {
   const snapshot = await getMarketSnapshot(env, fetchFn, now, chain, options);
   const { signal } = options;
   const db = env.ROUTING_DB;
+  const canaries = chain.discover ? loadCanaryEvidence(db, signal) : Promise.resolve(null);
   const [ranked, quota] = await Promise.all([
-    withValueOrder(snapshot, db, now, chain, signal), readQuotaPayload(db, chain.quotaRowId, signal).catch(() => null)
+    withValueOrder(snapshot, db, now, chain, signal, canaries),
+    readQuotaPayload(db, chain.quotaRowId, signal).catch(() => null)
   ]);
   signal?.throwIfAborted();
-  const served = applyQuotaHealth(ranked, freshQuota(quota, now));
+  const checked = applyQuotaHealth(ranked, freshQuota(quota, now));
+  const served = { ...checked, models: orderAutoCandidates(checked.models, chain, null) };
   return { ...served, declared: chain.members ? chain.members.map(m => m.id) : null,
     parameters: chainParameters(chain), diagnostics: chainDiagnostics(served, chain) };
 }

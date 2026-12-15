@@ -12,10 +12,11 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const area = await mkdtemp(join(tmpdir(), 'router-workerd-'));
 const key = 'offline-fixture-key';
 const model = 'cx/gpt-6.1-terra';
-const peer = 'grok/grok-4.7';
+const peer = 'oai/gpt-6-luna';
 const chains = Object.values(MARKET_CHAINS);
 const probesPerBeat = 2 * chains.length;
 let refused = false;
+let failLead = false;
 let probes = 0;
 const calls = [];
 const successfulBids = new Set();
@@ -39,6 +40,7 @@ const stub = createServer(async (req, res) => {
     successfulBids.add(req.headers['x-max-output-price']);
   } else {
     calls.push(request.model);
+    if (failLead && request.model === model) { res.writeHead(503).end('{}'); return; }
     if (refused && request.model === model) { res.writeHead(403).end('{}'); return; }
   }
   const answer = 'loopback-ok';
@@ -60,7 +62,9 @@ const config = join(area,'wrangler.json');
 const logPath = join(area,'runtime.log');
 const persist = join(area,'state');
 const main = join(area,'worker.mjs');
-await writeFile(main, `import router from ${JSON.stringify(join(root,'src/worker.js'))};\nconst outgoing = globalThis.fetch;\nglobalThis.fetch = (input, init) => String(input).startsWith(${JSON.stringify(mockBase + '/')}) ? outgoing(input, init) : Promise.resolve(new Response(null, {status: 503}));\nexport default router;\n`);
+await writeFile(main, `import router from ${JSON.stringify(join(root,'src/worker.js'))};\nconst outgoing = globalThis.fetch;\nglobalThis.fetch = (input, init) => String(input) === 'https://models.fru.dev/api/boards/aa-intelligence'
+  ? Promise.resolve(Response.json({ranking:[{name:'GPT-6 Luna',score:28}]}))
+  : String(input).startsWith(${JSON.stringify(mockBase + '/')}) ? outgoing(input, init) : Promise.resolve(new Response(null, {status: 503}));\nexport default router;\n`);
 await writeFile(config, JSON.stringify({name:'router-resilience-fixture', main, compatibility_date:'2026-05-01',
   vars:{INFERHUB_API_KEY:key, INFERHUB_BASE_URL:mockBase},
   d1_databases:[{binding:'ROUTING_DB',database_name:'router-resilience-fixture',database_id:'00000000-0000-4000-8000-000000000001',migrations_dir:join(root,'migrations')}]}));
@@ -71,6 +75,12 @@ let dev, out;
 try {
   const migration = spawnSync('bunx',wr('d1','migrations','apply','ROUTING_DB','--local','--persist-to',persist),{cwd:area,env,encoding:'utf8',timeout:18000});
   assert.equal(migration.status,0,`${migration.stdout}\n${migration.stderr}\n${migration.error || ''}`);
+  // Synthetic history lives only in the temporary D1, never in the live ledger.
+  const rows = Array.from({length: 5}, () => `('infered/auto','${model}','inferhub-auto',1,200,1000)`).join(',');
+  const seed = spawnSync('bunx',wr('d1','execute','ROUTING_DB','--local','--persist-to',persist,'--command',
+    `INSERT INTO routing_attempts (requested_model,model,provider,ok,status,latency_ms) VALUES ${rows}`),
+    {cwd:area,env,encoding:'utf8',timeout:18000});
+  assert.equal(seed.status,0,`${seed.stdout}\n${seed.stderr}\n${seed.error || ''}`);
   out = await open(logPath,'w');
   dev = spawn('bunx',wr('dev','--local','--ip','127.0.0.1','--port',String(routerPort),'--inspector-port','0','--test-scheduled','--persist-to',persist),{cwd:area,env,stdio:['ignore',out.fd,out.fd],detached:true});
   let live;
@@ -124,7 +134,17 @@ try {
   assert.equal(sse.status,200,s);
   assert.match(s,/loopback-ok/);
   assert.equal(s.match(/\[DONE\]/g)?.length,1);
-  assert.equal(calls.length, 2);
+  assert.deepEqual(calls, [model, model], 'qualified lead served JSON and SSE');
+  for (const chain of chains) {
+    const book = await inspect(chain);
+    assert.equal(book[0]?.primaryQualified, true);
+    assert.deepEqual(book.slice(0, 2).map(m => m.modelId), [model, peer]);
+  }
+  failLead = true;
+  const rescue = await chat(false);
+  assert.equal(rescue.status, 200, await rescue.text());
+  assert.deepEqual(calls.slice(2), [model, peer], 'a lead 503 tried Luna next');
+  failLead = false;
   refused = true;
   await bench();
   await until(async () => {
@@ -137,12 +157,12 @@ try {
   const during = await chat(false);
   assert.equal(during.status, 200);
   assert.equal(JSON.parse(await during.text()).choices[0].message.content, 'loopback-ok');
-  assert.deepEqual(calls.slice(2), [peer], 'the refused model was not attempted');
+  assert.deepEqual(calls.slice(4), [peer], 'the refused model was not attempted');
   refused = false;
   await bench();
   await until(() => measured(model, 'ok'), 'recovered model has a new successful probe in every book');
   assert.equal(probes, 3 * probesPerBeat, 'refused models remained in all three probe rotations');
-  console.log(`PASS workerd + isolated D1: live 200 / ready 503 cold → ready 200; JSON and SSE 200; refusal skipped → re-probed and restored; ${probes} loopback probes across all three bid caps`);
+  console.log(`PASS workerd + isolated D1: live 200 / ready 503 cold → ready 200; qualified lead JSON/SSE 200 and 503 → Luna 200; refusal skipped → re-probed and restored; ${probes} loopback probes across all three bid caps`);
 } catch (error) {
   console.error(error);
   try { console.error((await readFile(logPath,'utf8')).slice(-4000)); } catch {}
