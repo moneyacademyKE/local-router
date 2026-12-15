@@ -280,7 +280,7 @@ export async function loadHealth(db, now = Date.now()) {
  * says so); they just no longer decide who is first. Callers that own a
  * measured ordering — the cascade products — keep the default `reorder: true`.
  */
-export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
+export function applyValueRanking(snapshot, health, { reorder = true, now = Date.now(), canaries = null, includeRefused = false } = {}) {
   const models = Array.isArray(snapshot?.models) ? snapshot.models : [];
   if (!models.length) return snapshot;
   const fleetRate = Number.isFinite(health?.fleet?.rate) ? health.fleet.rate : null;
@@ -373,7 +373,21 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
     const valueTier = accountRefused || refusalAgedOut ? "refused"
       : ownTier === "disproven" ? "disproven"
         : vTier === "unreliable" && !strongRecord && ok === 0 ? "unreliable" : ownTier;
-    return { ...m, thinBook: thin, reliability: round(reliability), speed: round(speed),
+    const routedQualified = (valueTier === "proven" || valueTier === "thin") &&
+      attempts >= 5 && 10 * ok >= 9 * attempts && streak === 0;
+    const canary = canaries?.[m.modelId];
+    const age = now - canary?.completedAt;
+    // Exact-model tool canaries can start a trial, but are not routed traffic.
+    // Fresh routed failures always take precedence over this bootstrap.
+    const canaryQualified = Number.isFinite(canary?.completedAt) && age >= 0 && age < 24 * 60 * 60 * 1000 &&
+      Number.isInteger(canary?.attempts) && canary.attempts >= 20 && canary.ok === canary.attempts &&
+      Number.isFinite(canary.maxOutputPrice) && Number.isFinite(m.completion) &&
+      m.completion >= 0 && m.completion <= canary.maxOutputPrice &&
+      !(h?.fail > 0) && streak === 0 && !cooling && !accountRefused && !refusalAgedOut;
+    const primaryQualified = routedQualified || canaryQualified;
+    const qualificationSource = routedQualified ? "routed" : canaryQualified ? "live-canary" : null;
+    return { ...m, lastHealthFailureAt: h?.lastFailAt ?? null,
+      thinBook: thin, reliability: round(reliability), speed: round(speed), primaryQualified, qualificationSource,
       valueScore: score === null ? null : round((score * reliability * speed) / cost),
       measuredAttempts: attempts, cooling, stalled, streak, valueTier,
       accountRefused, refusalAgedOut, refusedCount: Number(h?.refused) || 0,
@@ -396,7 +410,7 @@ export function applyValueRanking(snapshot, health, { reorder = true } = {}) {
   // Skipping never empties a chain — if every member is refused, they all stay
   // and the request fails with the real reason rather than "no candidates".
   const usable = ranked.filter(m => !m.accountRefused);
-  const served = usable.length ? usable : ranked;
+  const served = !includeRefused && usable.length ? usable : ranked;
   return { ...snapshot, health: { windowHours: health?.windowHours ?? null,
     fleetRate, fastestMs: health?.fleet?.fastestMs ?? null,
     computedAt: health?.computedAt ?? null, cooldownMs: HEALTH_COOLDOWN_MS,

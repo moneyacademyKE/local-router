@@ -8,7 +8,7 @@ import { resolveVirtualModel, getModelMetadata, CASCADE_CHAINS, CEILING_EXEMPT_M
 import { getQuotesForModel, calculateSavingsPct } from "./pricing.js";
 import { getProviderStats, isCircuitOpen } from "./metrics.js";
 import { MARKET_CHAINS } from "./chains.js";
-import { isChainMember } from "./auto.js";
+import { orderAutoCandidates } from "./auto.js";
 
 export const DEFAULT_WEIGHTS = {
   price: 0.5,
@@ -241,11 +241,9 @@ export function rankCandidates({
   if (marketChain) {
     const bid = maxFallbackPrice === null ? marketChain.bid : Math.min(marketChain.bid, maxFallbackPrice);
     if (!Number.isFinite(bid) || bid < 0) return [];
-    return (autoSnapshot?.models || []).filter(m =>
-      isChainMember(marketChain, m) &&
-      Number.isFinite(m.completion) && m.completion >= 0 && m.completion <= bid
-    ).map((m, i) => {
-      const providerId = "inferhub-auto";
+    const providerId = "inferhub-auto";
+    const circuitOpen = (m) => isCircuitOpen(metricsStore, providerId, m.modelId);
+    return orderAutoCandidates(autoSnapshot?.models || [], marketChain, bid, circuitOpen, autoSnapshot?.toolPolicy).map((m, i) => {
       const meta = getModelMetadata(m.modelId);
       const quote = { providerId, modelId: m.modelId, prompt: m.prompt,
         completion: m.completion, blendedPrice: m.prompt * 0.25 + m.completion * 0.75, priceSource: "spot" };
@@ -253,7 +251,8 @@ export function rankCandidates({
       return { providerId, modelId: m.modelId, quote, family: meta.family, tier: meta.tier,
         quality: meta.quality, blendedPrice: quote.blendedPrice, outputTokenPrice: m.completion,
         savingsPct: calculateSavingsPct(m.modelId, quote), isPrimary: i === 0, chainIndex: i,
-        escalationLevel: 0, budgetTier: bid, maxOutputPrice: bid,
+        escalationLevel: 0, budgetTier: bid,
+        maxOutputPrice: Math.min(bid, m.toolQualification?.maxOutputPrice ?? bid),
         // The candidate is rebuilt from a field whitelist, so anything the
         // ranking attached must be carried explicitly or it dies here. p90Ms
         // was missing: attemptTimeoutFor() saw null on EVERY served request and
@@ -262,8 +261,8 @@ export function rankCandidates({
         // snapshot) and was dead on the wire (built from this object).
         p90Ms: Number.isFinite(m.p90Ms) ? m.p90Ms : null,
         p90Samples: Number.isFinite(m.p90Samples) ? m.p90Samples : null,
-        circuitTripped: isCircuitOpen(metricsStore, providerId, m.modelId), ...stats };
-    }).sort((a, b) => Number(a.circuitTripped) - Number(b.circuitTripped) || a.chainIndex - b.chainIndex);
+        circuitTripped: circuitOpen(m), ...stats };
+    });
   }
   const isCascadeRequest = Boolean(CASCADE_CHAINS[model]) ||
                            maxFallbackPrice !== null;

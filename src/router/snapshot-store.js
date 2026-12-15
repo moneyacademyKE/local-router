@@ -29,3 +29,14 @@ export async function loadSnapshotRow(db, rowId, period, refresh, { signal, time
     return last;
   }
 }
+
+export const AUTO_CANARY_ROW_ID = "auto-chain-qualification-v1";
+
+export async function loadCanaryEvidence(db, signal) {
+  try {
+    const row = await withinDeadline(ROUTING_READ_TIMEOUT_MS, signal, () => readSnapshot(db, AUTO_CANARY_ROW_ID));
+    return row ? JSON.parse(row.payload)?.models : null;
+  } catch {
+    return null;
+  }
+}

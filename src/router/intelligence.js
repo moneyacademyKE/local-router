@@ -56,7 +56,9 @@ const RECORDED = [
   ["oai/gpt-6.1-terra", 51],
   ["ali/kimi-k3.1-pro", 46],
   ["grok/grok-4.7", 35.5],
-  ["ali/glm-5.3", 32]
+  ["ali/glm-5.3", 32],
+  // Score 28 on the live AA board on 2026-12-15; keep the named reserve on cold start.
+  ["oai/gpt-6-luna", 28]
 ];
 
 // A maker name some sellers write INSIDE the model segment (`mv/zai-glm-5-3`),

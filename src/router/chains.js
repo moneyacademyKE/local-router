@@ -40,6 +40,7 @@ export const MARKET_READ_TTL_MS = 5 * 60 * 1000;
 // Families the owner keeps out of every market chain, by family key. Argon
 // stays out (owner directive 2026-11-11).
 export const OWNER_EXCLUDED_FAMILIES = ["gemini4argon"];
+export const AUTO_RESERVE_MODEL = "oai/gpt-6-luna";
 
 // ---- infered/auto-budget ---------------------------------------------------
 
