@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getAutoSnapshot } from "../src/router/auto.js";
+import { buildAutoSnapshot, getAutoSnapshot } from "../src/router/auto.js";
 import { MARKET_CHAINS } from "../src/router/chains.js";
 import { applyValueRanking } from "../src/router/health.js";
 import { createMetricsStore } from "../src/router/metrics.js";
@@ -89,4 +89,14 @@ test("verified Sol canary evidence expires and never overrides a measured failur
   assert.equal(ranked({ ok: 0, fail: 1, lastStatus: 503, lastFailAt: now, streak: 1 }).primaryQualified, false);
   assert.equal(ranked({}, now + 24 * 3600000).primaryQualified, false);
   assert.equal(ranked({}, now, { ...offered, completion: 0.51 }).primaryQualified, false);
+});
+
+test("a cold market keeps the in-cap Luna reserve without the optional score board", () => {
+  const offer = (id, out) => ({ id, output_modality: "text", pricing: { min_ask_in: 0.001, min_ask_out: out } });
+  for (const lane of Object.values(MARKET_CHAINS)) {
+    const book = buildAutoSnapshot({ data: [offer(luna, 0.005), offer("fixture/unknown-family", 0.001)] }, now, lane, null);
+    assert.deepEqual(book.models.map(m => [m.modelId, m.score, m.scoreSource]), [[luna, 28, "recorded"]]);
+    assert.ok(book.unscored.includes("fixture/unknown-family"));
+    assert.deepEqual(buildAutoSnapshot({ data: [offer(luna, lane.bid + 0.01)] }, now, lane, null).models, []);
+  }
 });
