@@ -30,3 +30,5 @@ jobs:
 
       - name: Test suite
         run: bb test-all
+      - name: Offline router resilience cases
+        run: node --test --test-timeout=4000 test/*_test.mjs

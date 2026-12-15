@@ -36,7 +36,8 @@ import { streamUsage, finalizeUsage, USAGE_NEEDLE } from "./usage.js";
 import { createUsageRelay } from "./usagecost.js";
 import { attemptTimeoutFor } from "./timeout.js";
 import { repairBodyFor } from "./repair.js";
-import { readFirstUpstreamChunk, readWithStall, STALL_TIMEOUT_MS } from "./upstream-read.js";
+import { untilAborted } from "./deadline.js";
+import { readFirstUpstreamChunk, readUpstreamError, readWithStall, STALL_TIMEOUT_MS } from "./upstream-read.js";
 
 const DEFAULT_TIMEOUT_MS = 25000;
 export const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 15000;
@@ -49,7 +50,6 @@ export const DEFAULT_PRE_COMMIT_BUDGET_MS = 60000;
 const NON_RETRYABLE_OPEN_STATUSES = new Set([401, 403, 404]);
 const MODEL_SCOPED_OPEN_STATUSES = new Set([400, 401, 403, 404]);
 export { NON_RETRYABLE_OPEN_STATUSES, MODEL_SCOPED_OPEN_STATUSES };
-const MAX_FIRST_CHUNK_BYTES = 1 * 1024 * 1024;
 const MAX_SSE_EVENT_CHARS = 1 * 1024 * 1024;
 const ERROR_NEEDLE = '{"error":{';
 const DONE_FRAME = "data: [DONE]\n\n";
@@ -78,17 +78,19 @@ export async function openUpstreamStream({
   if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
 
   try {
-    const response = await fetchFn(`${baseUrl}/chat/completions`, {
+    const response = await untilAborted(controller.signal, () => fetchFn(`${baseUrl}/chat/completions`, {
       method: "POST",
       headers,
       body: JSON.stringify({ ...requestBody, model: candidate.modelId }),
       signal: controller.signal
-    });
-    clearTimeout(timeoutId);
+    }));
 
     if (!response.ok) {
+      const errText = await readUpstreamError(response, controller.signal);
+      requestSignal?.throwIfAborted();
+      controller.abort();
+      clearTimeout(timeoutId);
       detachClientAbort();
-      const errText = await response.text().catch(() => "Unknown error");
       return {
         ok: false, status: response.status, latencyMs: Date.now() - startTime,
         reason: `Provider ${candidate.providerId} (${candidate.modelId}) returned ${response.status}: ${errText}`
@@ -99,39 +101,49 @@ export async function openUpstreamStream({
     // the boundary instead of feeding a frameless JSON body to the SSE relay.
     const contentType = response.headers.get("content-type") || "";
     if (!contentType.includes("text/event-stream")) {
+      const json = await untilAborted(controller.signal, () => response.json()).catch((error) => {
+        if (controller.signal.aborted) throw error;
+        return null;
+      });
+      clearTimeout(timeoutId);
       detachClientAbort();
-      const json = await response.json().catch(() => null);
       if (!json || !Array.isArray(json.choices)) {
         return { ok: false, status: 502, latencyMs: Date.now() - startTime, reason: "Upstream returned a non-SSE, non-completion body" };
       }
-      return {
-        ok: true, reader: jsonCompletionToSseStream(json).getReader(), buffered: [],
-        startTime, detachClientAbort: () => {}
-      };
+      const reader = jsonCompletionToSseStream(json).getReader();
+      return { ok: true, reader, buffered: [], startTime, timeoutMs, close: () => { void reader.cancel().catch(() => {}); } };
     }
     if (!response.body) {
+      clearTimeout(timeoutId);
       detachClientAbort();
       return { ok: false, status: 502, latencyMs: Date.now() - startTime, reason: "Upstream returned no body" };
     }
 
     const reader = response.body.getReader();
-    const prefix = await readFirstUpstreamChunk(reader, requestSignal, firstByteTimeoutMs);
-    if (!prefix.ok) {
+    const close = () => {
       detachClientAbort();
-      try { await reader.cancel(); } catch {}
+      controller.abort();
+      void reader.cancel().catch(() => {});
+    };
+    const prefix = await readFirstUpstreamChunk(reader, controller.signal, firstByteTimeoutMs);
+    clearTimeout(timeoutId);
+    if (!prefix.ok) {
+      const clientGone = Boolean(requestSignal?.aborted);
+      const timedOut = controller.signal.aborted && !clientGone;
+      close();
       return {
-        ok: false, status: prefix.clientGone ? 499 : 503,
-        latencyMs: Date.now() - startTime, reason: prefix.reason, clientGone: prefix.clientGone
+        ok: false, status: clientGone ? 499 : timedOut ? 504 : 503,
+        latencyMs: Date.now() - startTime, reason: timedOut ? "Request timed out" : prefix.reason, clientGone
       };
     }
-    return { ok: true, reader, buffered: prefix.buffered, startTime, detachClientAbort };
+    return { ok: true, reader, buffered: prefix.buffered, startTime, timeoutMs, close };
   } catch (err) {
     clearTimeout(timeoutId);
     detachClientAbort();
     const clientGone = Boolean(requestSignal && requestSignal.aborted);
     return {
       ok: false, status: clientGone ? 499 : 504, latencyMs: Date.now() - startTime,
-      reason: clientGone ? "Client disconnected" : (err.name === "AbortError" ? "Request timed out" : err.message),
+      reason: clientGone ? "Client disconnected" : (controller.signal.aborted ? "Request timed out" : (err?.message || "Upstream request failed")),
       clientGone
     };
   }
@@ -141,7 +153,7 @@ export function executeStreamingWithSplice({
   candidates, requestBody, apiKey, metricsStore, fetchFn = fetch,
   baseUrl = "https://api.inferhub.dev/v1", timeoutMs = DEFAULT_TIMEOUT_MS,
   firstByteTimeoutMs = DEFAULT_FIRST_BYTE_TIMEOUT_MS, requestSignal = null,
-  preCommitBudgetMs = DEFAULT_PRE_COMMIT_BUDGET_MS,
+  preCommitBudgetMs = DEFAULT_PRE_COMMIT_BUDGET_MS, startedAt = Date.now(),
   onStreamOutcome = null, maxAttempts = 10,
   // Injectable so tests can pin the stall bound without waiting 30s for it.
   stallTimeoutMs = STALL_TIMEOUT_MS
@@ -151,7 +163,6 @@ export function executeStreamingWithSplice({
   let decoder = new TextDecoder();
   const encoder = new TextEncoder();
   const errors = [];
-  const startedAt = Date.now();
 
   let served = null;
   let firstCommitAt = null;
@@ -253,27 +264,25 @@ export function executeStreamingWithSplice({
         // unclamped per-attempt timeout let two 25s attempts run 50.8s under a
         // 30s budget and still answer 503 (live 2026-11-18, infered/auto).
         const remainingBudgetMs = preCommitBudgetMs - (Date.now() - startedAt);
-        if (!firstCommitAt && remainingBudgetMs <= 0) {
+        if (remainingBudgetMs <= 0) {
           budgetCut = true;
           break;
         }
         attemptsUsed++;
-        // After the first commit the budget no longer applies — the client is
-        // already reading content, and clamping there would cut a live answer.
-        // The per-model ceiling comes from that model's own p90 (timeout.js):
-        // a member that usually answers in 4s must not hold the ladder for 25s.
         const modelTimeoutMs = attemptTimeoutFor(candidate, timeoutMs);
-        const attemptTimeoutMs = firstCommitAt ? modelTimeoutMs : Math.min(modelTimeoutMs, remainingBudgetMs);
-        const attemptFirstByteMs = Math.min(firstByteTimeoutMs, attemptTimeoutMs);
-
-        // A 400 naming a field is a body verdict: repair once, then judge.
-        const openAttempt = (b) => openUpstreamStream({ candidate, requestBody: b, apiKey, fetchFn, baseUrl, timeoutMs: attemptTimeoutMs, firstByteTimeoutMs: attemptFirstByteMs, requestSignal });
-        let opened = await openAttempt(requestBody);
+        const openAttempt = (b, remaining) => openUpstreamStream({ candidate, requestBody: b, apiKey, fetchFn, baseUrl,
+          timeoutMs: Math.min(modelTimeoutMs, remaining), firstByteTimeoutMs: Math.min(firstByteTimeoutMs, modelTimeoutMs, remaining), requestSignal });
+        let opened = await openAttempt(requestBody, remainingBudgetMs);
         const repairedBody = opened.ok || opened.clientGone ? null : repairBodyFor(requestBody, opened.status, opened.reason);
-        if (repairedBody) opened = await openAttempt(repairedBody);
+        if (repairedBody) {
+          const remaining = preCommitBudgetMs - (Date.now() - startedAt);
+          if (remaining <= 0) budgetCut = true;
+          else opened = await openAttempt(repairedBody, remaining);
+        }
         if (!opened.ok) {
+          if (opened.clientGone) break;
           recordSample(metricsStore, candidate.providerId, candidate.modelId, {
-            latencyMs: opened.latencyMs || attemptTimeoutMs, ttftMs: opened.latencyMs || attemptTimeoutMs,
+            latencyMs: opened.latencyMs ?? modelTimeoutMs, ttftMs: opened.latencyMs ?? modelTimeoutMs,
             success: false, error: opened.reason
           });
           errors.push({
@@ -281,7 +290,6 @@ export function executeStreamingWithSplice({
             status: opened.status, latencyMs: opened.latencyMs ?? null,
             error: opened.reason
           });
-          if (opened.clientGone) break;
           if (MODEL_SCOPED_OPEN_STATUSES.has(opened.status)) refusedModels.add(candidate.modelId);
           if (NON_RETRYABLE_OPEN_STATUSES.has(opened.status)) nonRetryableOpen = true;
           continue;
@@ -293,6 +301,7 @@ export function executeStreamingWithSplice({
         if (committed && errors.length > 0) bumpUsage("streamSplices");
         heldErrorChunk = null;
         let candidateDied = false;
+        let contentTimedOut = false;
         let emptyDone = false;
         const quotaGate = createQuotaFrameGate();
         // Per-candidate parser state: a partial SSE event or pending UTF-8
@@ -349,28 +358,23 @@ export function executeStreamingWithSplice({
             state = await relay(chunk);
             if (state !== "continue") break;
           }
-          let stalled = false;
           while (state === "continue") {
-            const next = await readWithStall(opened.reader, stallTimeoutMs);
-            if (next.stalled) { stalled = true; break; }
+            // Role frames and keepalives commit HTTP, not an answer. They
+            // cannot renew either the attempt window or the shared budget.
+            const remaining = contentSeen ? stallTimeoutMs : opened.startTime + opened.timeoutMs - Date.now();
+            const next = remaining <= 0 ? { stalled: true }
+              : await readWithStall(opened.reader, Math.min(stallTimeoutMs, remaining), requestSignal);
+            if (next.stalled) { contentTimedOut = !contentSeen; break; }
             if (next.done) break;
             state = await relay(next.value);
           }
-          if (stalled) {
-            // Release the upstream instead of leaving a dead socket pinned open.
-            try { await opened.reader.cancel(); } catch {}
-            // Nothing committed yet: an ordinary miss, so the next candidate
-            // serves. Content already relayed: the client keeps what it got.
-            if (!contentSeen) candidateDied = true;
-          }
-          if (state === "continue") state = await relay(null, true);
+          if (state === "continue" && !contentTimedOut) state = await relay(null, true);
           if (state === "dead" || state === "poisoned") candidateDied = true;
-        } catch (err) {
+        } catch {
           candidateDied = true;
-        } finally {
-          try { opened.detachClientAbort(); } catch {}
-        }
+        } finally { opened.close(); }
 
+        if (requestSignal?.aborted) break;
         if (contentSeen) {
           // This candidate produced the answer — it owns the stream to the end.
           if (candidateDied) {
@@ -408,7 +412,6 @@ export function executeStreamingWithSplice({
 
         // Pre-content end (bare EOF, withheld error frame, or [DONE] with zero
         // content): a candidate failure the client never has to see.
-        try { await opened.reader.cancel(); } catch {}
         bumpUsage("preContentFailures");
         if (emptyDone) bumpUsage("emptyDoneCorpses");
         recordSample(metricsStore, candidate.providerId, candidate.modelId, {
@@ -417,9 +420,9 @@ export function executeStreamingWithSplice({
           error: candidateDied ? "upstream stream errored before content" : "upstream ended before content"
         });
         errors.push({
-          providerId: candidate.providerId, modelId: candidate.modelId, status: 502,
+          providerId: candidate.providerId, modelId: candidate.modelId, status: contentTimedOut ? 504 : 502,
           latencyMs: Date.now() - opened.startTime,
-          error: emptyDone ? "empty_completion"
+          error: contentTimedOut ? "stream_timed_out_pre_content" : emptyDone ? "empty_completion"
             : candidateDied ? "stream_errored_pre_content" : "stream_ended_pre_content"
         });
         if (requestSignal && requestSignal.aborted) break;

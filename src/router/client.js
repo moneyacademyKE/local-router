@@ -10,6 +10,8 @@ import { executeStreamingWithSplice, DEFAULT_FIRST_BYTE_TIMEOUT_MS, DEFAULT_PRE_
 import { classifyExhaustion } from "./exhaustion.js";
 import { isCodexCreditRefusal } from "./quota.js";
 import { repairBodyFor } from "./repair.js";
+import { untilAborted } from "./deadline.js";
+import { readUpstreamError } from "./upstream-read.js";
 import { nonStreamingTimeoutFor, nonStreamingBudgetFor } from "./timeout.js";
 
 const DEFAULT_TIMEOUT_MS = 25000;
@@ -64,19 +66,21 @@ async function executeCandidateRequest({
   }
 
   try {
-    const response = await fetchFn(`${baseUrl}/chat/completions`, {
+    const response = await untilAborted(controller.signal, () => fetchFn(`${baseUrl}/chat/completions`, {
       method: "POST",
       headers,
       body: JSON.stringify(upstreamBody),
       signal: controller.signal
-    });
+    }));
 
     // The attempt deadline stays armed past the headers on purpose: fetch
     // resolves when headers land, but a non-streaming answer arrives in the
     // body. Clearing here left `response.json()` with no bound at all — the
     // ledger held two such requests for 72 minutes (2026-12-10 audit P1).
     if (!response.ok) {
-      const errText = await response.text().catch(() => "Unknown error");
+      const errText = await readUpstreamError(response, controller.signal);
+      requestSignal?.throwIfAborted();
+      controller.abort();
       clearTimeout(timeoutId);
       detachClientAbort();
       return {
@@ -87,7 +91,7 @@ async function executeCandidateRequest({
       };
     }
 
-    const json = await response.json();
+    const json = await untilAborted(controller.signal, () => response.json());
     clearTimeout(timeoutId);
     if ((json.choices || []).some(c => isCodexCreditRefusal(c?.message?.content))) {
       detachClientAbort();
@@ -118,7 +122,7 @@ async function executeCandidateRequest({
       status: clientGone ? 499 : 504,
       error: clientGone
         ? "Client disconnected"
-        : (err.name === "AbortError" ? "Request timed out" : err.message),
+        : (controller.signal.aborted ? "Request timed out" : (err?.message || "Upstream request failed")),
       latencyMs: Date.now() - startTime
     };
   }
@@ -134,6 +138,7 @@ export function executeWithFallback({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   firstByteTimeoutMs = DEFAULT_FIRST_BYTE_TIMEOUT_MS,
   preCommitBudgetMs = DEFAULT_PRE_COMMIT_BUDGET_MS,
+  startedAt = Date.now(),
   requestSignal = null,
   onStreamOutcome = null,
   maxAttempts = 10,
@@ -150,7 +155,7 @@ export function executeWithFallback({
     if (requestBody && requestBody.stream) {
       return executeStreamingWithSplice({
         candidates, requestBody, apiKey, metricsStore, fetchFn, baseUrl,
-        timeoutMs, firstByteTimeoutMs, preCommitBudgetMs, requestSignal, onStreamOutcome, maxAttempts,
+        timeoutMs, firstByteTimeoutMs, preCommitBudgetMs, startedAt, requestSignal, onStreamOutcome, maxAttempts,
         ...(stallTimeoutMs === undefined ? {} : { stallTimeoutMs })
       });
     }
@@ -177,7 +182,6 @@ export function executeWithFallback({
     const budgetMs = tightenedBudget
       ? preCommitBudgetMs
       : nonStreamingBudgetFor(attemptCeilingMs, preCommitBudgetMs);
-    const startedAt = Date.now();
     const remainingBudgetMs = () => budgetMs - (Date.now() - startedAt);
     let budgetCut = false;
     // Same contract as the streaming path: a 4xx from upstream is an account

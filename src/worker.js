@@ -1,7 +1,7 @@
 /** Infered — dynamic virtual LLM router for the InferHub spot marketplace. */
 
 import { CASCADE_CHAINS, resolveStrongLink, canonicalModelName } from "./router/catalog.js";
-import { createPriceCache, updateSpotPrices, calculateSavingsPct, ingestInferHubModelsResponse, buildRatecard, getQuotesForModel, getMarketState } from "./router/pricing.js";
+import { createPriceCache, updateSpotPrices, calculateSavingsPct, buildRatecard, getQuotesForModel, getMarketState } from "./router/pricing.js";
 import { createMetricsStore, getProviderStats, getUsageSummary } from "./router/metrics.js";
 import { createCacheStore, computeRequestKey, getCachedResponse, putCachedResponse } from "./router/cache.js";
 import { resolveSessionId, getSessionPin, recordSessionPin } from "./router/session.js";
@@ -15,6 +15,8 @@ import { checkBodySize, validateChatBody, MAX_BODY_BYTES } from "./router/valida
 import { getAutoSnapshot, runHeartbeat } from "./router/auto.js";
 import { MARKET_CHAINS } from "./router/chains.js";
 import { buildDiagnostics } from "./router/diagnostics.js";
+import { routerReadiness } from "./router/readiness.js";
+import { syncLiveInferHubQuotes } from "./router/market-feed.js";
 
 const MAX_BODY_BYTES_STRING = MAX_BODY_BYTES;
 
@@ -70,30 +72,6 @@ function parseWeightsAndBudget(request, requestBody, env, url) {
   return { weights, maxFallbackPrice };
 }
 
-async function syncLiveInferHubQuotes(priceCache, baseUrl, apiKey) {
-  try {
-    const res = await fetch(`${baseUrl}/models`, {
-      headers: { "Authorization": `Bearer ${apiKey}` }
-    });
-    if (res.ok) {
-      const data = await res.json();
-      ingestInferHubModelsResponse(priceCache, data);
-      priceCache.lastSyncOkAt = Date.now();
-      priceCache.lastSyncFailure = null;
-      const arr = Array.isArray(data) ? data : (data?.data || []);
-      priceCache.lastSyncRaw = {
-        at: Date.now(),
-        total: arr.length,
-        withPricing: arr.filter(m => m && m.pricing).length,
-        astraEntry: arr.find(m => /astra/i.test(m?.id || "")) || null,
-        ids: arr.slice(0, 50).map(m => m?.id)
-      };
-    }
-  } catch (e) {
-    priceCache.lastSyncFailure = String(e?.message || e).slice(0, 200);
-  }
-}
-
 function triggerBackgroundSwrSyncIfNeeded(priceCache, baseUrl, apiKey, ctx) {
   if (!apiKey) return;
   const now = Date.now();
@@ -141,8 +119,15 @@ export default {
       ? null
       : jsonResponse({ error: { message: "Admin token required.", type: "authentication_error" } }, 401);
 
-    // Continuous SWR Market Polling: Asynchronously refresh order books if stale
-    triggerBackgroundSwrSyncIfNeeded(priceCache, baseUrl, apiKey, ctx);
+    if (path === "/v1/ready" && request.method === "GET") {
+      const { body, status } = await routerReadiness(env);
+      return jsonResponse(body, status, { "Cache-Control": "no-store" });
+    }
+    // Read-only health checks must not cause market activity. Chat triggers
+    // warm-up separately; the Auto route uses its own persisted live book.
+    if (path !== "/v1/health" && path !== "/v1/chat/completions") {
+      triggerBackgroundSwrSyncIfNeeded(priceCache, baseUrl, apiKey, ctx);
+    }
 
     if (path === "/" || path === "/analytics") {
       if (!env?.ROUTING_DB && path === "/analytics") {
@@ -277,12 +262,18 @@ export default {
         // infered/ form; canonicalise before anything compares the string.
         const requestedModel = canonicalModelName(requestBody.model) || "infered/glm-budget";
         const { weights, maxFallbackPrice } = parseWeightsAndBudget(request, requestBody, env, url);
-        // A market chain is served from its own hourly snapshot, or not at all.
+        request.signal.throwIfAborted();
+        // A market chain is served from its own live snapshot, or not at all.
         let autoSnapshot = null;
         const marketChain = MARKET_CHAINS[requestedModel] || null;
         if (marketChain) {
-          try { autoSnapshot = await getAutoSnapshot(env, undefined, Date.now(), marketChain); }
-          catch { return jsonResponse({ error: { message: "Auto market snapshot unavailable; no safe route.", type: "provider_error" } }, 503); }
+          try { autoSnapshot = await getAutoSnapshot(env, undefined, requestStart, marketChain, { signal: request.signal }); }
+          catch {
+            request.signal.throwIfAborted();
+            return jsonResponse({ error: { message: "Auto market snapshot unavailable; no safe route.", type: "provider_error" } }, 503);
+          }
+        } else {
+          triggerBackgroundSwrSyncIfNeeded(priceCache, baseUrl, apiKey, ctx);
         }
         const startAtModel = request.headers.get("X-Infered-Tier") === "strong" ? resolveStrongLink(requestedModel) : null;
 
@@ -290,15 +281,13 @@ export default {
         // fingerprint — 99.91% of traffic sends no header (D1 audit 2026-09-10),
         // and a pin that engages for 0.1% of requests is dead code.
         const sessionId = resolveSessionId(request, requestBody);
-        const sessionAffinity = await getSessionPin(cacheStore, sessionId, env);
-
-        // 1b. Session circuit breaker (breaker.js): a client that keeps
-        // retrying into a dead route is told to back off instead of being
-        // handed another 10-attempt ladder.
-        const breaker = await breakerGate({
-          store: cacheStore, env, ctx, sessionId, requestedModel,
-          budgetCap: maxFallbackPrice, requestStart
-        });
+        // Optional DB-backed pin and breaker reads share the same wall time.
+        const [sessionAffinity, breaker] = await Promise.all([
+          getSessionPin(cacheStore, sessionId, env, request.signal),
+          breakerGate({ store: cacheStore, env, ctx, sessionId, requestedModel,
+            budgetCap: maxFallbackPrice, requestStart, signal: request.signal })
+        ]);
+        request.signal.throwIfAborted();
         if (breaker.refusal) return breaker.refusal;
 
         // 2. Exact Deterministic Response Caching check
@@ -356,6 +345,7 @@ export default {
             metricsStore,
             fetchFn,
             baseUrl,
+            startedAt: requestStart,
             requestSignal: request.signal,
             onStreamOutcome: (o) => {
               if (reportStreamOutcome) reportStreamOutcome(o);
@@ -480,6 +470,7 @@ export default {
 
         return jsonResponse(responseBody, 200, telemetryHeaders);
       } catch (err) {
+        if (request.signal.aborted) return jsonResponse({ error: { message: "Client disconnected.", type: "client_closed_request" } }, 499);
         return jsonResponse({ error: { message: err.message, type: "internal_error" } }, 500);
       }
     }
