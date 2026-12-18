@@ -96,7 +96,7 @@ export function applyToolQualification(snapshot, evidence, now, quotaBook) {
 
 // Serving may retain a verdict after an inconclusive retry; that can no longer
 // authorize tool spending. Require a successful probe at this lane's actual bid.
-function confirmedEnabled(probe, bid, now) {
+export function confirmedEnabled(probe, bid, now) {
   return probe?.status === "ok" && probe.bid === bid && probe.attemptedAt == null &&
     Number.isFinite(probe.probedAt) && probe.probedAt <= now && now - probe.probedAt <= ENABLEMENT_FRESH_MS;
 }

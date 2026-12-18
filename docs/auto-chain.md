@@ -72,7 +72,7 @@ Measured on the local door immediately after the change: `zai/glm-5.3-flash` 3 â
 
 **Not cached.** Neither market chain is answered from the deterministic response cache: a cached reply would freeze one member's answer for a chain whose order is meant to move.
 
-**The heartbeat** measures every chain every 30 minutes, one after the other, each probe under its own chain's bid. A discovered chain can hold more members than one scheduled run can probe, so the battery measures up to twelve eligible models per lane, prioritizing never-tested models and then those probed longest ago. Refused models stay in this rotation so they can recover without receiving user traffic.
+**The heartbeat** measures every chain every 30 minutes, one after the other, each probe under its own chain's bid. Of the existing twelve cheap probes per lane, one goes to the eligible model that served the most successful requests on that lane in the last two hours, and one to a distinct eligible fallback. The fallback prefers a fresh success at the same bid over an unconfirmed model; within either group, it prefers the configured reserve over other ranked candidates. Unused slots go back to rotation, which tests never-checked models first, then those checked longest ago. Refused models stay in rotation so they can recover without receiving user traffic. These slots only change which models get cheap checks; scheduled tool calls still require a fresh 200 for the exact model at the lane's bid.
 
 ## Vendor demotion (2026-12-04)
 

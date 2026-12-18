@@ -17,6 +17,7 @@ import { untilAborted, withinDeadline } from "./deadline.js";
 import { readMarketModels, CATALOG_TIMEOUT_MS, ROUTING_READ_TIMEOUT_MS } from "./market-feed.js";
 import { loadCanaryEvidence, loadSnapshotRow, readSnapshot } from "./snapshot-store.js";
 import { applyToolQualification, qualificationEnabled, readQualification, runToolQualification } from "./qualification.js";
+import { loadProbeTraffic, quotaProbePriority, quotaProbeOrder } from "./probe-priority.js";
 
 // chainDiagnostics lives in chain-report.js now (P9 pushed auto.js past the
 // ceiling); re-exported so the module's public surface is unchanged.
@@ -27,11 +28,7 @@ export const AUTO_HOUR_MS = 60 * 60 * 1000;
 // the scheduled refresh run every 30 minutes, without changing hourly D1 keys.
 export const AUTO_HEARTBEAT_MS = 30 * 60 * 1000;
 export const AUTO_MAX_HEARTBEAT_MS = 35 * 60 * 1000;
-// One probe is one upstream subrequest, and a scheduled invocation dies at 50
-// of them. A discovered chain can hold far more members than that, so one
-// battery measures QUOTA_PROBE_CAP of them and the next battery measures the
-// ones it did not reach: the cap is a ROTATION, not a headlock (2026-12-13).
-export const QUOTA_PROBE_CAP = 12;
+export { QUOTA_PROBE_CAP, quotaProbeOrder } from "./probe-priority.js";
 
 // Cache economics (owner rule 2026-11-11; measured live on the marketplace:
 // a repeated long prefix cached nearly all input at 0.10x the fresh ask).
@@ -300,29 +297,6 @@ export function classifyQuotaProbe(status, message) {
   return { status: "unknown" };
 }
 
-/** Which members this battery measures: those never probed first, then the
- * stalest, chain order breaking ties. A cap of 12 against a 21-member chain is
- * a ROTATION, not a headlock. Slicing the market-order head meant members 13+
- * were never measured at all — the chain could carry twelve verdicts and nine
- * unknowns for as long as it lived, and a never-tried member is exactly what
- * the order then leads with (owner 2026-12-13: rank the models that actually
- * serve, which first means finding out which ones those are). Never-probed
- * members go first so the whole book is covered within two beats — the hour a
- * served quota verdict is allowed to be stale. */
-export function quotaProbeOrder(members, previousResults = {}) {
-  const lastAt = (m) => {
-    const probe = previousResults?.[m.modelId];
-    const at = probe?.attemptedAt ?? probe?.probedAt;
-    return Number.isFinite(at) ? at : null;
-  };
-  return members
-    .map((member, index) => ({ member, index, at: lastAt(member) }))
-    .sort((a, b) => (a.at === null ? 0 : 1) - (b.at === null ? 0 : 1) ||
-      (a.at ?? 0) - (b.at ?? 0) || a.index - b.index)
-    .slice(0, QUOTA_PROBE_CAP)
-    .map(x => x.member);
-}
-
 /** The quota book already recorded for a chain, or null. A read failure is a
  * soft miss for serving, but a heartbeat must not overwrite an unread book. */
 async function readQuotaPayload(db, rowId, signal) {
@@ -342,11 +316,12 @@ async function readQuotaPayload(db, rowId, signal) {
  * already on record and drops members that have left the chain, so the payload
  * is a book of the whole chain rather than one window of its head. The returned
  * payload is the truth either way. */
-export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date.now(), chain = MARKET_CHAINS[AUTO_MODEL]) {
+export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date.now(), chain = MARKET_CHAINS[AUTO_MODEL], recentTraffic) {
   const baseUrl = env?.INFERHUB_BASE_URL || "https://api.inferhub.dev/v1";
   const prior = await readQuotaPayload(env?.ROUTING_DB, chain.quotaRowId);
+  const priority = quotaProbePriority(members, recentTraffic, freshQuota(prior, now)?.results, chain.bid, now);
   const results = {};
-  const probed = quotaProbeOrder(members, prior?.results);
+  const probed = quotaProbeOrder(members, prior?.results, priority);
   for (const member of probed) {
     const started = Date.now();
     let status, message;
@@ -381,7 +356,7 @@ export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date
   // and the chain would still serve nine unknowns.
   const current = new Set(members.map(m => m.modelId));
   const carried = Object.entries(prior?.results || {}).filter(([modelId]) => current.has(modelId));
-  const payload = { hour, probedAt: now, results: { ...Object.fromEntries(carried), ...results } };
+  const payload = { hour, probedAt: now, priority, results: { ...Object.fromEntries(carried), ...results } };
   try {
     if (env?.ROUTING_DB) await withinDeadline(ROUTING_READ_TIMEOUT_MS, null, () => env.ROUTING_DB.prepare(
       `INSERT INTO auto_chain_snapshot (id, hour, payload) VALUES ('${chain.quotaRowId}', ?1, ?2) ` +
@@ -397,12 +372,13 @@ export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date
 
 /** Refresh and measure each book in isolation, then qualify across lanes. */
 export async function runHeartbeat(env, now = Date.now(), fetchFn = fetch) {
+  const traffic = await loadProbeTraffic(env?.ROUTING_DB, now);
   const books = [];
   for (const chain of Object.values(MARKET_CHAINS)) {
     try {
       const snapshot = await getMarketSnapshot(env, fetchFn, now, chain, {});
       const ranked = await withValueOrder(snapshot, env.ROUTING_DB, now, chain, undefined, null, true);
-      const quota = await probeQuotaHealth(env, ranked.models, fetchFn, now, chain);
+      const quota = await probeQuotaHealth(env, ranked.models, fetchFn, now, chain, traffic.get(chain.model));
       books.push({ chain, snapshot, quota: freshQuota(quota, now) });
     } catch { console.error(`heartbeat: ${chain.model} skipped (market or quota unavailable)`); }
   }

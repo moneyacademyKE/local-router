@@ -446,9 +446,9 @@
     (is (= 12 (count (:firstProbes res))) "one beat is still capped at QUOTA_PROBE_CAP")
     (is (= (mapv #(str "m" (format "%02d" %)) (range 12)) (:firstProbes res))
         "a cold book measures the head of the chain first")
-    (is (= ["m12" "m13" "m14" "m15" "m16" "m17" "m18" "m19" "m00" "m01" "m02" "m03"]
+    (is (= ["m00" "m12" "m13" "m14" "m15" "m16" "m17" "m18" "m19" "m01" "m02" "m03"]
            (:secondProbes res))
-        "the next beat finishes the unmeasured tail, then refreshes the stalest head")
+        "after the reserved fallback, the next beat finishes the unmeasured tail, then refreshes the stalest head")
     (is (= 12 (:firstBook res)))
     (is (= 20 (:secondBook res)) "the payload is a book of the whole chain, not one window of its head")
     (is (= 20 (:persisted res)) "the cumulative book is what gets persisted")
