@@ -110,8 +110,8 @@ export const MS_PER_OUTPUT_TOKEN = 30;
 /** Ceiling for one non-streaming attempt: long answers, still bounded. */
 export const MAX_NONSTREAM_TIMEOUT_MS = 120000;
 
-/** Ceiling for the whole non-streaming ladder: two full attempts, no more. */
-export const MAX_NONSTREAM_BUDGET_MS = 180000;
+/** Hard ceiling for the whole non-streaming candidate ladder. */
+export const MAX_NONSTREAM_BUDGET_MS = 120000;
 
 /**
  * Per-attempt ceiling for a non-streaming call.
@@ -131,9 +131,13 @@ export function nonStreamingTimeoutFor(requestBody, defaultTimeoutMs, budgetFloo
 }
 
 /**
- * The ladder budget for a non-streaming call: enough for two attempts at the
- * size the answer needs. One attempt alone would make the first dead member
- * fatal; three would multiply the wait by a timeout that is already large.
+ * Total retry budget for the non-streaming candidate ladder.
+ *
+ * executeWithFallback shares this budget across attempts. If an eligible
+ * backup remains, the current candidate may use at most half the time left;
+ * a lone candidate keeps its full answer allowance. Repairs share the current
+ * candidate's deadline. The hard cap prevents a second wait from stretching
+ * the request to the old three-minute ceiling.
  */
 export function nonStreamingBudgetFor(attemptCeilingMs, defaultBudgetMs) {
   return Math.min(Math.max(defaultBudgetMs, attemptCeilingMs * 2), MAX_NONSTREAM_BUDGET_MS);

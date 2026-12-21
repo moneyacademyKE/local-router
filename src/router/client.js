@@ -171,9 +171,8 @@ export function executeWithFallback({
     // request died 504 after three 25s cuts). Size the ceiling and the ladder
     // from the client's own output budget instead of the streaming default.
     //
-    // A caller that TIGHTENS the budget is tightening the whole contract, so
-    // the widening applies only to the default: an explicit 300ms budget must
-    // still cut the attempt at 300ms (chase_test pins this).
+    // A caller that TIGHTENS the budget tightens the whole ladder, not just
+    // one attempt. An explicit 300ms budget must still bound all its retries.
     const tightenedBudget = preCommitBudgetMs < DEFAULT_PRE_COMMIT_BUDGET_MS;
     const sizedCeilingMs = nonStreamingTimeoutFor(requestBody, timeoutMs, preCommitBudgetMs);
     const attemptCeilingMs = tightenedBudget
@@ -191,7 +190,7 @@ export function executeWithFallback({
     // 2026-11-09: raw flash spent 10 fetches on 10 identical refusals).
     const refusedModels = new Set();
 
-    for (const candidate of candidates) {
+    for (const [index, candidate] of candidates.entries()) {
       // Don't start new upstream attempts for a caller who already left,
       // or once the retry budget is spent (free plan: 50 subrequests/request —
       // a long order book must not be able to burn them all on one request).
@@ -203,17 +202,22 @@ export function executeWithFallback({
         break;
       }
 
+      // Leave half the remaining time for a viable backup. A lone candidate
+      // keeps its full answer allowance. Pin the candidate deadline ONCE so
+      // a body repair cannot steal the backup's reservation.
+      const hasBackup = errors.length + 1 < maxAttempts && candidates.slice(index + 1)
+        .some(next => !refusedModels.has(next.modelId));
+      const candidateDeadline = Date.now() + Math.min(attemptCeilingMs,
+        remainingBudgetMs() / (hasBackup ? 2 : 1));
+
       // One body repair per candidate: a 400 that names a field is upstream
       // telling us what it disliked, not that the model is broken. Retry the
       // same candidate once without that field before branding it refused.
       // The timeout is recomputed per call so neither the first try nor the
       // repair can outlive the budget that admitted the candidate.
       const attempt = (body) => {
-        const leftMs = remainingBudgetMs();
-        if (leftMs <= 0) {
-          budgetCut = true;
-          return null;
-        }
+        const leftMs = Math.min(remainingBudgetMs(), candidateDeadline - Date.now());
+        if (leftMs <= 0) return null;
         return executeCandidateRequest({
           candidate,
           requestBody: body,
@@ -223,7 +227,7 @@ export function executeWithFallback({
           // The p90 clamp describes TIME TO FIRST BYTE and is meaningless for
           // a call that waits for the whole body, so non-streaming uses the
           // ceiling directly rather than attemptTimeoutFor().
-          timeoutMs: Math.min(attemptCeilingMs, leftMs),
+          timeoutMs: leftMs,
           requestSignal
         });
       };
@@ -232,8 +236,9 @@ export function executeWithFallback({
       if (!result.success) {
         const repaired = repairBodyFor(requestBody, result.status, result.error);
         if (repaired) {
-          result = await attempt(repaired);
-          if (!result) break;
+          // A late repair cannot take the backup's share. Keep the first
+          // failure for the ledger if no candidate time remains.
+          result = await attempt(repaired) || result;
         }
       }
 
@@ -327,6 +332,8 @@ export function executeWithFallback({
         failoverErrors: errors
       };
     }
+
+    budgetCut ||= remainingBudgetMs() <= 0;
 
     // Same verdict as the streaming path, from the same pure function: a
     // timeout-only chain is a gateway timeout (504), not a dry book (503),

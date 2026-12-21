@@ -199,8 +199,8 @@
                   budgetCut: (result.error || '').includes('Pre-commit budget')
                 }));")]
       (is (false? (:success res)))
-      (is (= 1 (:attempts res))
-          "the budget is spent after the first clamped attempt, so the second is never authorized")
+      (is (= 2 (:attempts res))
+          "the tightened JSON budget is shared: a stalled lead cannot starve the backup")
       (is (< (:elapsedMs res) 1200)
           "wall clock stays near the 300ms budget on the JSON path too, not two full 25s timeouts")
       (is (:budgetCut res) "the failure names the budget so the ledger can tell it from a dry book")

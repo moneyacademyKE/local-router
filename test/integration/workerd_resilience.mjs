@@ -17,6 +17,8 @@ const model = 'cx/gpt-6.1-terra';
 const peer = 'oai/gpt-6-luna';
 const chains = Object.values(MARKET_CHAINS);
 const qualification = process.argv.includes('--qualification');
+const deadline = process.argv.includes('--deadline');
+let stallAll = false;
 const budgetBid = Math.min(...chains.map(chain => chain.bid));
 const toolBids = [];
 const probesPerBeat = 2 * chains.length;
@@ -58,6 +60,7 @@ const stub = createServer(async (req, res) => {
     successfulBids.add(req.headers['x-max-output-price']);
   } else {
     calls.push(request.model);
+    if (stallAll || (deadline && failLead && request.model === model)) return;
     if (failLead && request.model === model) { res.writeHead(503).end('{}'); return; }
     if (refused && request.model === model) { res.writeHead(403).end('{}'); return; }
   }
@@ -88,7 +91,7 @@ await writeFile(config, JSON.stringify({name:'router-resilience-fixture', main, 
   d1_databases:[{binding:'ROUTING_DB',database_name:'router-resilience-fixture',database_id:'00000000-0000-4000-8000-000000000001',migrations_dir:join(root,'migrations')}]}));
 const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: area, XDG_CONFIG_HOME:area, CI:'true', WRANGLER_SEND_METRICS:'false', CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:'false', NO_PROXY:'127.0.0.1,localhost' };
 const wr = (...args) => ['--no-install','wrangler@4.163.0',...args,'--config',config];
-const get = (path, init = {}) => fetch(base + path, {...init,signal:AbortSignal.timeout(7500)});
+const get = (path, init = {}) => fetch(base + path, {...init,signal:AbortSignal.timeout(deadline && path === '/v1/chat/completions' ? 125000 : 7500)});
 let dev, out;
 try {
   const migration = spawnSync('bunx',wr('d1','migrations','apply','ROUTING_DB','--local','--persist-to',persist),{cwd:area,env,encoding:'utf8',timeout:18000});
@@ -154,7 +157,7 @@ try {
   ready=await get('/v1/ready');
   assert.equal(ready.status,200,'heartbeat produced all three books via D1');
   assert.equal(Object.keys((await ready.json()).chains).length,3);
-  const chat = (stream) => get('/v1/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'infered/auto',stream,max_tokens:24,messages:[{role:'user',content:'offline fixture'}]})});
+  const chat = (stream) => get('/v1/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:deadline ? 'infered/auto-budget' : 'infered/auto',stream,max_tokens:deadline ? 4000 : 24,messages:[{role:'user',content:'offline fixture'}]})});
   const json = await chat(false);
   const j = await json.text();
   assert.equal(json.status,200,j);
@@ -171,9 +174,24 @@ try {
     assert.deepEqual(book.slice(0, 2).map(m => m.modelId), [model, peer]);
   }
   failLead = true;
+  const rescueStart = Date.now();
   const rescue = await chat(false);
   assert.equal(rescue.status, 200, await rescue.text());
-  assert.deepEqual(calls.slice(2), [model, peer], 'a lead 503 tried Luna next');
+  assert.deepEqual(calls.slice(2), [model, peer], 'the failed lead tried Luna next');
+  if (deadline) {
+    const rescuedMs = Date.now() - rescueStart;
+    assert.ok(rescuedMs >= 59000 && rescuedMs < 65000, `real HTTP handoff: ${rescuedMs}ms`);
+    stallAll = true;
+    const start = Date.now();
+    const failed = await chat(false);
+    const failedBody = await failed.text();
+    const elapsed = Date.now() - start;
+    assert.equal(failed.status, 504, failedBody);
+    assert.ok(elapsed >= 119000 && elapsed < 125000, `real HTTP deadline: ${elapsed}ms`);
+    assert.deepEqual(calls.splice(4), [model, peer], 'both silent models were attempted');
+    stallAll = false;
+    console.log(`PASS real HTTP Auto Budget: stalled lead → backup 200 in ${rescuedMs}ms; dual stall → 504 in ${elapsed}ms`);
+  }
   failLead = false;
   if (qualification) {
     await until(async () => (await inspect(chains[0]))[0]?.modelId === peer,

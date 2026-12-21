@@ -59,7 +59,9 @@
 ;; wrong statistic for it: the flat 25s default capped the whole ANSWER at
 ;; roughly 6k output tokens. Measured 2026-12-10: a max_tokens:4000 request
 ;; died `504 - pre-commit budget exhausted after 60003ms` after three 25s cuts,
-;; while a 6,033-token answer had taken 24.8s on an attempt that did land.
+;; while a 6,033-token answer had taken 24.8s on an attempt that did land. The
+;; ladder now has a hard 120s total cap: no candidate/fallback chain can stretch
+;; a stalled non-streaming request to the former 180s maximum.
 
 (deftest test-nonstream-policy
   (testing "A non-streaming attempt is sized by the answer, not by first-byte p90"
@@ -82,10 +84,21 @@
       (is (= 120000 (:large res)) "20k tokens is capped, not unbounded")
       (is (= 120000 (:capped res)) "the ceiling still bounds one attempt")
       (is (= 120000 (:alt res)) "max_completion_tokens is honoured too")
-      (is (= 120000 (:budget res)) "the ladder admits two full attempts")
-      (is (= 180000 (:budgetCap res)) "the ladder itself is capped")
+      (is (= 120000 (:budget res)) "the ladder is capped at one two-minute slow-attempt budget")
+      (is (= 120000 (:budgetCap res)) "the ladder itself is capped at two minutes")
       (is (= 120000 (:cap res)))
-      (is (= 180000 (:budgetCapConst res))))))
+      (is (= 120000 (:budgetCapConst res))))))
+
+(deftest test-nonstream-ladder-budget-ends-before-three-minute-deadline
+  (testing "the whole fallback ladder never borrows the legacy three-minute wait"
+    (let [res (run-node-eval
+               "import { nonStreamingBudgetFor, MAX_NONSTREAM_BUDGET_MS } from './src/router/timeout.js';
+                console.log(JSON.stringify({
+                  budget: nonStreamingBudgetFor(180000, 60000),
+                  budgetCap: MAX_NONSTREAM_BUDGET_MS
+                }));")]
+      (is (= 120000 (:budget res)) "a large per-request timeout cannot extend total fallback beyond two minutes")
+      (is (= 120000 (:budgetCap res)) "the shared ladder ceiling is 120s, not 180s"))))
 
 (deftest test-nonstream-outlives-the-first-byte-ceiling
   (testing "A non-streaming attempt is not cut at the first-byte floor"
