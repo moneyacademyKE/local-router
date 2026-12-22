@@ -77,12 +77,18 @@ export function orderAutoCandidates(models, chain, bid = chain.bid, circuitOpen 
   const available = m => !circuitOpen(m) && !m.saturated && !m.accountRefused &&
     !m.refusalAgedOut && !m.cooling && !m.stalled && m.quota?.status !== "refused" && m.quota?.status !== "quota";
   const reserve = ranked.find(m => m.modelId === AUTO_RESERVE_MODEL && available(m) && m.valueTier !== "disproven");
-  if (!toolPolicy && !reserve) return ranked;
-  const eligible = ranked.filter(m => m.modelId !== AUTO_RESERVE_MODEL && available(m) &&
+  const usable = ranked.filter(available);
+  // Seller quota is a demotion, never a ban; only account-level 403s leave a
+  // chain that has another usable member (owner rules 2026-11-11/12-13).
+  const candidates = usable.length
+    ? [...usable, ...ranked.filter(m => !available(m) && !m.accountRefused && m.quota?.status !== "refused")]
+    : ranked; // all unavailable: keep the recovery path
+  if (!toolPolicy && !reserve) return candidates;
+  const eligible = candidates.filter(m => m.modelId !== AUTO_RESERVE_MODEL && available(m) &&
     (toolPolicy ? m.toolQualification && (bid ?? chain.bid) >= m.toolQualification.maxOutputPrice : m.primaryQualified));
   if (toolPolicy) eligible.sort((a, b) => b.toolQualification.value - a.toolQualification.value);
   const lead = eligible[0];
-  return [...[lead, reserve].filter(Boolean), ...ranked.filter(m => m !== lead && m !== reserve)];
+  return [...[lead, reserve].filter(Boolean), ...candidates.filter(m => m !== lead && m !== reserve)];
 }
 
 /** Drops everything a persisted row names that the chain no longer admits: a

@@ -68,9 +68,11 @@ export function refusalAgeMs(rows, now = Date.now()) {
  *             the chain as a last resort, so a re-enabled model can be
  *             rediscovered without leading the chain while it is broken.
  *
- * The window-wide rule stays: a member this door never answered at all, and
- * that refuses twice, is refused without an expiry — there is no older
- * success to lean on, so the verdict has nothing to age out of.
+ * Even when this door has never answered the model, a repeated 403 is not a
+ * permanent verdict: after the TTL, the model returns as a last-resort probe.
+ * That is the only way this router can discover an owner re-enabling it while
+ * it was skipped. A fresh refusal remains refused; a stale one remains
+ * visibly aged-out and is kept behind live alternatives.
  */
 export function refusalVerdict({
   refusedCount = 0,
@@ -80,14 +82,9 @@ export function refusalVerdict({
   ttlMs = REFUSAL_TTL_MS
 } = {}) {
   const neverAnswered = Number(refusedCount) >= 2 && Number(ok) === 0;
-  if (Number(refusalStreak) < REFUSAL_STREAK_MIN) {
-    return { refused: neverAnswered, agedOut: false };
-  }
-  if (age === null || !Number.isFinite(Number(age))) {
-    return { refused: true, agedOut: false };
-  }
-  if (Number(age) <= Number(ttlMs)) {
-    return { refused: true, agedOut: false };
-  }
-  return { refused: neverAnswered, agedOut: !neverAnswered };
+  const refusalEvidence = neverAnswered || Number(refusalStreak) >= REFUSAL_STREAK_MIN;
+  if (!refusalEvidence) return { refused: false, agedOut: false };
+  const hasAge = age !== null && Number.isFinite(Number(age));
+  if (!hasAge || Number(age) <= Number(ttlMs)) return { refused: true, agedOut: false };
+  return { refused: false, agedOut: true };
 }

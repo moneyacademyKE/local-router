@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildAutoSnapshot, getAutoSnapshot } from "../src/router/auto.js";
+import { buildAutoSnapshot, getAutoSnapshot, orderAutoCandidates } from "../src/router/auto.js";
 import { MARKET_CHAINS } from "../src/router/chains.js";
 import { applyValueRanking } from "../src/router/health.js";
+import { intelligenceFromBoard } from "../src/router/intelligence.js";
 import { createMetricsStore } from "../src/router/metrics.js";
 import { rankCandidates } from "../src/router/pareto.js";
 
@@ -56,12 +57,14 @@ test("a quota-saturated lead cannot displace Luna; a quota-saturated Luna gets n
   assert.ok(!ids(route("infered/auto", refused)).includes(luna));
 });
 
-test("inspection uses the same ordering as execution, without changing the market book", async () => {
+test("inspection keeps available candidates first and retains a saturated member for recovery", async () => {
   const lane = MARKET_CHAINS["infered/auto"];
   const book = { model: lane.model, bid: lane.bid, fetchedAt: now, models: market };
   const saved = {
     [lane.rowId]: book,
-    [lane.quotaRowId]: { hour: Math.floor(now / 3600000), results: { [azAstra]: { status: "refused" } } },
+    [lane.quotaRowId]: { hour: Math.floor(now / 3600000), results: {
+      [azAstra]: { status: "refused" }, [sol]: { status: "quota" }
+    } },
     "auto-health": health({ [sol]: healthy(10), [azAstra]: healthy(10) })
   };
   const env = { INFERHUB_API_KEY: "fixture", ROUTING_DB: { prepare: (sql) => ({
@@ -71,8 +74,9 @@ test("inspection uses the same ordering as execution, without changing the marke
     } })
   }) } };
   const snapshot = await getAutoSnapshot(env, () => { throw new Error("fresh fixture must not hit the market"); }, now, lane);
-  assert.deepEqual(ids(snapshot.models), [sol, luna]);
-  assert.deepEqual(ids(route(lane.model, snapshot.models)), [sol, luna]);
+  assert.deepEqual(ids(snapshot.models), [luna, sol]);
+  assert.deepEqual(snapshot.models.filter(m => m.saturated).map(m => m.modelId), [sol]);
+  assert.deepEqual(ids(route(lane.model, snapshot.models)), [luna, sol]);
   assert.deepEqual(ids(book.models), [luna, sol, azAstra]);
 });
 
@@ -99,4 +103,49 @@ test("a cold market keeps the in-cap Luna reserve without the optional score boa
     assert.ok(book.unscored.includes("fixture/unknown-family"));
     assert.deepEqual(buildAutoSnapshot({ data: [offer(luna, lane.bid + 0.01)] }, now, lane, null).models, []);
   }
+});
+
+test("discovered chains skip account refusals but demote quota and other unavailable members", () => {
+  const lane = MARKET_CHAINS["infered/auto"];
+  const unavailable = [
+    { modelId: "fixture/account-refused", accountRefused: true },
+    { modelId: "fixture/refusal-aged-out", refusalAgedOut: true },
+    { modelId: "fixture/saturated", saturated: true },
+    { modelId: "fixture/cooling", cooling: true },
+    { modelId: "fixture/stalled", stalled: true },
+    { modelId: "fixture/quota-refused", quota: { status: "refused" } },
+    { modelId: "fixture/quota-exhausted", quota: { status: "quota" } },
+    { modelId: "fixture/circuit-open" }
+  ].map((m, i) => ({ score: 40 + i, completion: 0.1, prompt: 0.02, ...m }));
+  const live = { modelId: "fixture/live", score: 35, completion: 0.1, prompt: 0.02 };
+  const circuitOpen = m => m.modelId === "fixture/circuit-open";
+
+  assert.deepEqual(ids(orderAutoCandidates([...unavailable, live], lane, null, circuitOpen)), [
+    "fixture/live", "fixture/refusal-aged-out", "fixture/saturated", "fixture/cooling",
+    "fixture/stalled", "fixture/quota-exhausted", "fixture/circuit-open"
+  ]);
+});
+
+test("discovered chains keep recovery order when every member is unavailable", () => {
+  const lane = MARKET_CHAINS["infered/auto"];
+  const unavailable = [
+    { modelId: "fixture/account-refused", accountRefused: true },
+    { modelId: "fixture/quota-exhausted", quota: { status: "quota" } }
+  ].map((m, i) => ({ score: 40 + i, completion: 0.1, prompt: 0.02, ...m }));
+
+  assert.deepEqual(ids(orderAutoCandidates(unavailable, lane)), unavailable.map(m => m.modelId));
+});
+
+test("Gemini Helium is only assigned an evidence-backed live board score", () => {
+  const offer = { id: "ag/gemini-helium", output_modality: "text",
+    pricing: { asks_in: [0.0435], asks_out: [0.2175, 0.3, 0.5, 0.825] } };
+  const lane = MARKET_CHAINS["infered/auto"];
+  const board = intelligenceFromBoard({ ranking: [{ model: "gemini-helium", name: "Gemini Helium", score: 55 }] });
+  const scored = buildAutoSnapshot({ data: [offer] }, now, lane, board);
+  const unscored = buildAutoSnapshot({ data: [offer] }, now, lane, null);
+
+  assert.equal(scored.models[0].score, 55);
+  assert.equal(scored.models[0].scoreSource, "board");
+  assert.deepEqual(unscored.models, []);
+  assert.deepEqual(unscored.unscored, ["ag/gemini-helium"]);
 });
