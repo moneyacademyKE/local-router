@@ -353,10 +353,10 @@ export function applyValueRanking(snapshot, health, { reorder = true, now = Date
           : ok > 0 ? (thin ? "thin" : "proven") : "unproven";
     // Account-refused, as CURRENT STATE: the account's own 403 on the
     // member's newest attempts, not a verdict spread over the whole window.
-    // The window rule stays as the floor (two 403s and this door never got a
-    // single answer — there is no older success to lean on), and because the
-    // evidence is that door's own ledger, a refusal on the cloud account
-    // never demotes a model locally.
+    // A current trailing 403 streak is scoped to this model at this door; a
+    // stale refusal must expire even if this door never got a success, or an
+    // owner re-enable can never be rediscovered. A refusal on the cloud
+    // account never demotes the model locally.
     const verdict = refusalVerdict({
       refusedCount: Number(h?.refused) || 0,
       ok,

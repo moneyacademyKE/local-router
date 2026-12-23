@@ -14,7 +14,7 @@ import { chainDiagnostics } from "./chain-report.js";
 import { familyKeys, intelligenceFor, intelligenceProvenance, loadIntelligence } from "./intelligence.js";
 import { versionPriors } from "./version-prior.js";
 import { untilAborted, withinDeadline } from "./deadline.js";
-import { readMarketModels, CATALOG_TIMEOUT_MS, ROUTING_READ_TIMEOUT_MS } from "./market-feed.js";
+import { accountEnabledFromCatalog, readAccountCatalog, readMarketModels, CATALOG_TIMEOUT_MS, ROUTING_READ_TIMEOUT_MS } from "./market-feed.js";
 import { loadCanaryEvidence, loadSnapshotRow, readSnapshot } from "./snapshot-store.js";
 import { applyToolQualification, qualificationEnabled, readQualification, runToolQualification } from "./qualification.js";
 import { loadProbeTraffic, quotaProbePriority, quotaProbeOrder } from "./probe-priority.js";
@@ -67,22 +67,35 @@ export function isChainMember(chain, model) {
   return !familyKeys(model.modelId).some(key => chain.exclude.includes(key));
 }
 
+// Order only by a confirmed account state; leave rank stable inside each group.
+function orderEnabledFirst(models, compare = () => 0) {
+  const rank = model => model.accountEnabled === true ? 0 : model.accountEnabled === false ? 2 : 1;
+  return [...models].sort((a, b) => rank(a) - rank(b) || compare(a, b));
+}
+
 // Use the same order for inspection and serving, after the effective bid and
 // circuit state are known. A reserve must be reachable inside the retry budget.
 export function orderAutoCandidates(models, chain, bid = chain.bid, circuitOpen = () => false, toolPolicy = false) {
-  const ranked = models.filter(m => isChainMember(chain, m) &&
-    (bid === null || (Number.isFinite(m.completion) && m.completion >= 0 && m.completion <= bid)))
-    .sort((a, b) => Number(circuitOpen(a)) - Number(circuitOpen(b)));
+  const pool = models.filter(m => isChainMember(chain, m) &&
+    (bid === null || (Number.isFinite(m.completion) && m.completion >= 0 && m.completion <= bid)));
+  const ranked = orderEnabledFirst(pool, (a, b) => Number(circuitOpen(a)) - Number(circuitOpen(b)));
   if (!chain.discover) return ranked;
   const available = m => !circuitOpen(m) && !m.saturated && !m.accountRefused &&
     !m.refusalAgedOut && !m.cooling && !m.stalled && m.quota?.status !== "refused" && m.quota?.status !== "quota";
   const reserve = ranked.find(m => m.modelId === AUTO_RESERVE_MODEL && available(m) && m.valueTier !== "disproven");
-  if (!toolPolicy && !reserve) return ranked;
-  const eligible = ranked.filter(m => m.modelId !== AUTO_RESERVE_MODEL && available(m) &&
+  const usable = ranked.filter(available);
+  // Seller quota is a demotion, never a ban; only account-level 403s leave a
+  // chain that has another usable member (owner rules 2026-11-11/12-13).
+  const candidates = usable.length
+    ? [...usable, ...ranked.filter(m => !available(m) && !m.accountRefused && m.quota?.status !== "refused")]
+    : ranked; // all unavailable: keep the recovery path
+  if (!toolPolicy && !reserve) return orderEnabledFirst(candidates);
+  const eligible = candidates.filter(m => m.modelId !== AUTO_RESERVE_MODEL && available(m) &&
     (toolPolicy ? m.toolQualification && (bid ?? chain.bid) >= m.toolQualification.maxOutputPrice : m.primaryQualified));
-  if (toolPolicy) eligible.sort((a, b) => b.toolQualification.value - a.toolQualification.value);
-  const lead = eligible[0];
-  return [...[lead, reserve].filter(Boolean), ...ranked.filter(m => m !== lead && m !== reserve)];
+  const lead = toolPolicy
+    ? orderEnabledFirst(eligible, (a, b) => b.toolQualification.value - a.toolQualification.value)[0]
+    : eligible[0];
+  return orderEnabledFirst([...[lead, reserve].filter(Boolean), ...candidates.filter(m => m !== lead && m !== reserve)]);
 }
 
 /** Drops everything a persisted row names that the chain no longer admits: a
@@ -143,7 +156,7 @@ function chainCandidates(chain, entries, board) {
   return { candidates, unscored };
 }
 
-export function buildAutoSnapshot(feed, now = Date.now(), chain = MARKET_CHAINS[AUTO_MODEL], board = null) {
+export function buildAutoSnapshot(feed, now = Date.now(), chain = MARKET_CHAINS[AUTO_MODEL], board = null, accountEnabled = null) {
   if (!Array.isArray(feed?.data)) throw new Error("Invalid live market response");
   const entries = new Map(feed.data.map(m => [m.id, m]));
   const { candidates, unscored } = chainCandidates(chain, feed.data, board);
@@ -189,6 +202,7 @@ export function buildAutoSnapshot(feed, now = Date.now(), chain = MARKET_CHAINS[
     const effectiveBlended = Number(((0.25 * effectiveInput) + (0.75 * depthPrice)).toFixed(6));
     models.push({ modelId: id, ...(Number.isFinite(score) ? { score } : {}),
       ...(scoreSource ? { scoreSource } : {}), ...(anchor ? { anchor } : {}),
+      ...(typeof accountEnabled?.[id] === "boolean" ? { accountEnabled: accountEnabled[id] } : {}),
       prompt, completion: asks[0],
       askCount: asks.length, inCapDepth: inCap.length, depthPrice, thinBook,
       supportsCache, effectiveInput, effectiveBlended });
@@ -394,14 +408,19 @@ async function getMarketSnapshot(env, fetchFn, now, chain, options) {
   const baseUrl = env.INFERHUB_BASE_URL || "https://api.inferhub.dev/v1";
   const row = await loadSnapshotRow(env.ROUTING_DB, chain.rowId, period, async signal => {
     const { intelligenceTimeoutMs = 1500 } = options;
-    // Optional intelligence runs alongside the catalog, not in the remaining
-    // tail of its deadline. Reserve most of the refresh window for the book.
-    const [models, board] = await Promise.all([
+    // Side feeds must time out before the book does: leave time to persist it.
+    const optionalBudgetMs = (options.timeoutMs ?? CATALOG_TIMEOUT_MS) / 2;
+    const [models, board, accountEnabled] = await Promise.all([
       readMarketModels(fetchFn, baseUrl, env.INFERHUB_API_KEY, signal),
-      chain.discover ? withinDeadline(Math.min(intelligenceTimeoutMs, (options.timeoutMs ?? CATALOG_TIMEOUT_MS) / 2), signal,
-        child => loadIntelligence(env, fetchFn, now, child)).catch(() => null) : null
+      chain.discover ? withinDeadline(Math.min(intelligenceTimeoutMs, optionalBudgetMs), signal,
+        child => loadIntelligence(env, fetchFn, now, child)).catch(() => null) : null,
+      chain.discover && env.INFERHUB_CATALOG_URL
+        ? withinDeadline(optionalBudgetMs, signal,
+          child => readAccountCatalog(fetchFn, env.INFERHUB_CATALOG_URL, env.INFERHUB_API_KEY, child)
+            .then(accountEnabledFromCatalog)).catch(() => null)
+        : null
     ]);
-    return buildAutoSnapshot(models, now, chain, board);
+    return buildAutoSnapshot(models, now, chain, board, accountEnabled);
   }, options);
   return { ...filterAutoSnapshotModels(JSON.parse(row.payload), chain), stale: Number(row.hour) < period };
 }

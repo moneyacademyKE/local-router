@@ -148,7 +148,8 @@
                   fresh: refusalVerdict({refusedCount: 40, ok: 2736, refusalStreak: 4, refusalAgeMs: 60000}),
                   stale: refusalVerdict({refusedCount: 40, ok: 2736, refusalStreak: 4, refusalAgeMs: 14400000}),
                   oneOnly: refusalVerdict({refusedCount: 1, ok: 10, refusalStreak: 1, refusalAgeMs: 1000}),
-                  never: refusalVerdict({refusedCount: 2, ok: 0, refusalStreak: 2, refusalAgeMs: 14400000}),
+                  neverFresh: refusalVerdict({refusedCount: 2, ok: 0, refusalStreak: 2, refusalAgeMs: 60000}),
+                  neverStale: refusalVerdict({refusedCount: 2, ok: 0, refusalStreak: 2, refusalAgeMs: 14400000}),
                   ttl: REFUSAL_TTL_MS
                 }));")]
       (is (true? (get-in res [:fresh :refused]))
@@ -158,9 +159,45 @@
           "a stale refusal lets the member back in — a skipped member is never tried, so its evidence stops moving")
       (is (true? (get-in res [:stale :agedOut])))
       (is (false? (get-in res [:oneOnly :refused])) "one refusal is an anecdote")
-      (is (true? (get-in res [:never :refused]))
-          "a door that never answered at all has no older success to age out of")
+      (is (true? (get-in res [:neverFresh :refused]))
+          "a never-answered model remains refused while its 403 evidence is fresh")
+      (is (false? (get-in res [:neverStale :refused]))
+          "a never-answered refusal must expire too, so a re-enabled model can be probed")
+      (is (true? (get-in res [:neverStale :agedOut])))
       (is (= 1800000 (:ttl res))))))
+
+(deftest test-stale-never-answered-model-returns-after-live-alternatives
+  (let [res (run-node-eval
+             "import { buildAutoSnapshot, orderAutoCandidates } from './src/router/auto.js';
+              import { applyValueRanking } from './src/router/health.js';
+              import { intelligenceFromBoard } from './src/router/intelligence.js';
+              import { MARKET_CHAINS } from './src/router/chains.js';
+              const now = Date.now(), lane = MARKET_CHAINS['infered/auto'];
+              const helium = 'ag/gemini-helium', live = 'fixture/live';
+              const board = intelligenceFromBoard({ranking:[
+                {model:'gemini-helium', score:55}, {model:'live', score:35}
+              ]});
+              const book = buildAutoSnapshot({data:[
+                {id:helium, output_modality:'text', pricing:{asks_in:[0.0435], asks_out:[0.2175,0.3,0.5,0.825]}},
+                {id:live, output_modality:'text', pricing:{asks_in:[0.01], asks_out:[0.1,0.2]}}
+              ]}, now, lane, board);
+              const health = {computedAt:now, fleet:{rate:1, fastestMs:1000}, models:{
+                [helium]:{ok:0,fail:4,refused:4,refusalStreak:4,refusalAgeMs:14400000,
+                  streak:4,lastStatus:403,lastFailAt:now-14400000},
+                [live]:{ok:10,fail:0,avgMs:1000,lastStatus:200,lastOkAt:now,streak:0}
+              }};
+              const ranked = applyValueRanking(book, health, {now});
+              const model = ranked.models.find(m=>m.modelId===helium);
+              const ordered = orderAutoCandidates(ranked.models, lane);
+              console.log(JSON.stringify({score:model?.score,scoreSource:model?.scoreSource,
+                accountRefused:model?.accountRefused,refusalAgedOut:model?.refusalAgedOut,
+                order:ordered.map(m=>m.modelId)}));")]
+    (is (= 55 (:score res)) "Helium uses its exact Artificial Analysis board score")
+    (is (= "board" (:scoreSource res)) "no synthetic version prior or hand-set score")
+    (is (false? (:accountRefused res)))
+    (is (true? (:refusalAgedOut res)))
+    (is (= ["fixture/live" "ag/gemini-helium"] (:order res))
+        "the expired refusal remains a last-resort probe behind a healthy seller")))
 
 (deftest test-chain-refused-by-the-account-says-so
   (testing "the owner-facing failure names the CAUSE and the remedy"

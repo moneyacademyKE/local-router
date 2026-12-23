@@ -12,6 +12,7 @@
   "triggers": { "crons": ["0,30 * * * *"] },
   "vars": {
     "INFERHUB_BASE_URL": "https://api.inferhub.dev/v1",
+    "INFERHUB_CATALOG_URL": "https://inferhub.dev/api/catalog",
     "ROUTING_POLICY": "budget-cascade",
     "PRICE_WEIGHT": "0.6",
     "SPEED_WEIGHT": "0.2",

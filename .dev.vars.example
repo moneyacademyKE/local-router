@@ -1,5 +1,6 @@
 INFERHUB_API_KEY=your_inferhub_api_key_here
 INFERHUB_BASE_URL=https://api.inferhub.dev/v1
+INFERHUB_CATALOG_URL=https://inferhub.dev/api/catalog
 ROUTING_POLICY=sol-budget-cascade
 MAX_FALLBACK_PRICE=0.10
 PRICE_WEIGHT=0.6
