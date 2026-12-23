@@ -123,7 +123,9 @@
                  const row = {hour: period, payload: JSON.stringify(payload)};
                  const db = {prepare(sql) { return {bind() { return {
                    async first() {
-                     if (sql.includes('WHERE id = ?1')) return health ? {payload: JSON.stringify(health)} : null;
+                     // The heartbeat publishes a measured empty ledger; a missing row means degraded health.
+                     if (sql.includes('WHERE id = ?1')) return {payload: JSON.stringify(health ??
+                       {computedAt: now, windowHours: 24, models: {}, fleet: {ok: 0, fail: 0, rate: null}})};
                      return sql.includes(`'${chain.rowId}'`) ? row : null;
                    },
                    async all() { return {results: []}; }, async run() {}, async batch() { return []; }
@@ -368,6 +370,7 @@
                 };
                 const db = {prepare(sql) { return {bind(...args) { return {
                   async first() {
+                    if (args[0] === 'auto-health' && sql.includes('RETURNING hour')) return {hour: args[1]};
                     for (const id of Object.keys(rows)) if (sql.includes(`'${id}'`)) return rows[id];
                     return null;
                   },

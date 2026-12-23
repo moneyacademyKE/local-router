@@ -8,7 +8,7 @@
  * ask advertises. A book with a single in-cap seller is admitted but flagged
  * thinBook (2026-11-18) — depth orders the chain, it does not ban supply. */
 
-import { loadHealth, applyValueRanking } from "./health.js";
+import { loadHealth, refreshHealth, applyValueRanking } from "./health.js";
 import { AUTO_MODEL, AUTO_RESERVE_MODEL, MARKET_CHAINS, chainParameters } from "./chains.js";
 import { chainDiagnostics } from "./chain-report.js";
 import { familyKeys, intelligenceFor, intelligenceProvenance, loadIntelligence } from "./intelligence.js";
@@ -370,14 +370,20 @@ export async function probeQuotaHealth(env, members, fetchFn = fetch, now = Date
   return payload;
 }
 
-/** Refresh and measure each book in isolation, then qualify across lanes. */
+/** Refresh shared health once, then measure each lane's seller quota. */
 export async function runHeartbeat(env, now = Date.now(), fetchFn = fetch) {
-  const traffic = await loadProbeTraffic(env?.ROUTING_DB, now);
+  if (!env?.ROUTING_DB || !env?.INFERHUB_API_KEY) return;
+  const traffic = await loadProbeTraffic(env.ROUTING_DB, now);
+  const health = await withinDeadline(CATALOG_TIMEOUT_MS, null,
+    signal => refreshHealth(env.ROUTING_DB, now, signal)).catch(() => {
+    console.error("heartbeat: health refresh failed");
+    return null;
+  });
   const books = [];
   for (const chain of Object.values(MARKET_CHAINS)) {
     try {
       const snapshot = await getMarketSnapshot(env, fetchFn, now, chain, {});
-      const ranked = await withValueOrder(snapshot, env.ROUTING_DB, now, chain, undefined, null, true);
+      const ranked = withValueOrder(snapshot, health, now, chain, null, true);
       const quota = await probeQuotaHealth(env, ranked.models, fetchFn, now, chain, traffic.get(chain.model));
       books.push({ chain, snapshot, quota: freshQuota(quota, now) });
     } catch { console.error(`heartbeat: ${chain.model} skipped (market or quota unavailable)`); }
@@ -417,30 +423,13 @@ function freshQuota(quota, now) {
   return { results: Object.fromEntries(Object.entries(quota.results).filter(measured)) };
 }
 
-/** Annotates the chain with measured health: reliability, speed, value tier,
- * attempt counts, cooldown. A declared chain is NOT reordered — the owner
- * declared the sequence (2026-11-21), so a model that has been slower or less
- * reliable still sits where the owner put it and says so in its own fields. A
- * value chain IS reordered: intelligence per dollar is a measurement, so the
- * measured order is the served order. A D1 read failure degrades to the
- * build order, never to a dead chain. Live failure still outranks the order
- * downstream: pareto.js pushes a circuit-tripped member to the back. */
-async function withValueOrder(snapshot, db, now, chain, signal, canaryEvidence = null, includeRefused = false) {
-  try {
-    const [health, canaries] = await Promise.all([
-      withinDeadline(ROUTING_READ_TIMEOUT_MS, signal, () => loadHealth(db, now)), canaryEvidence
-    ]);
-    if (!health) {
-      // Visible, not silent (audit P9, 2026-12-10): a D1 read failure used to
-      // return the unranked snapshot as if nothing had happened, so the chain
-      // quietly stopped ordering by measured health and every downstream
-      // report read the build order as the measured one.
-      return { ...snapshot, healthDegraded: { reason: "health_unavailable", at: now } };
-    }
-    return applyValueRanking(snapshot, health, { reorder: chain.order === "value", now, canaries, includeRefused });
-  } catch {
-    return { ...snapshot, healthDegraded: { reason: "health_unavailable", at: now } };
-  }
+// An unavailable measurement is not an empty ledger. Keep the book's original
+// order for serving and quota rotation until a measured snapshot is available.
+function withValueOrder(snapshot, health, now, chain, canaries, includeRefused) {
+  if (!health) return { ...snapshot, healthDegraded: { reason: "health_unavailable", at: now } };
+  return applyValueRanking(snapshot, health, {
+    reorder: chain.order === "value", now, canaries, includeRefused
+  });
 }
 
 /** Rank the last live book with current health and quota. A stale book
@@ -450,13 +439,14 @@ export async function getAutoSnapshot(env, fetchFn = fetch, now = Date.now(), ch
   const { signal } = options;
   const db = env.ROUTING_DB;
   const toolPolicy = chain.discover && qualificationEnabled(env);
-  const canaries = chain.discover && !toolPolicy ? loadCanaryEvidence(db, signal) : null;
-  const [ranked, quota, evidence] = await Promise.all([
-    withValueOrder(snapshot, db, now, chain, signal, canaries, toolPolicy),
+  const [health, canaries, quota, evidence] = await Promise.all([
+    withinDeadline(ROUTING_READ_TIMEOUT_MS, signal, () => loadHealth(db, now)).catch(() => null),
+    chain.discover && !toolPolicy ? loadCanaryEvidence(db, signal) : null,
     readQuotaPayload(db, chain.quotaRowId, signal).catch(() => null),
     toolPolicy ? readQualification(db, now, signal) : null
   ]);
   signal?.throwIfAborted();
+  const ranked = withValueOrder(snapshot, health, now, chain, canaries, toolPolicy);
   const quotaBook = freshQuota(quota, now);
   const qualified = toolPolicy ? applyToolQualification(ranked, evidence, now, quotaBook) : ranked;
   const usable = qualified.models.filter(m => !m.accountRefused);
