@@ -186,25 +186,30 @@ test("aborting a client releases a silent committed SSE read without waiting for
   assert.match(String(await within(end, 400)), /disconnected/);
 });
 
-test("a stalled optional board cannot hold a valid catalog out of a cold snapshot", async () => {
-  const now = Date.now();
-  let row;
-  const env = snapshotFixture(true, now);
-  env.ROUTING_DB.prepare = sql => ({ bind: (hour, payload) => ({
-    first: async () => sql.includes("id = 'auto'") ? row : null,
-    all: async () => ({ results: [] }),
-    run: async () => { if (sql.includes("VALUES ('auto',")) row = { hour, payload }; }
-  }) });
-  const scoredModel = "cx/gpt-6.1-terra"; // Recorded intelligence is available offline.
-  const fetchFn = async (requestUrl) => {
-    if (requestUrl !== `${url}/models`) return never();
-    // This still finishes inside the refresh window, but leaves no room to
-    // wait for an optional intelligence board if started sequentially.
-    await new Promise(resolve => setTimeout(resolve, 80));
-    return Response.json({ data: [{ id: scoredModel, pricing: { asks_in: [0.1], asks_out: [0.2] } }] });
-  };
-  const snapshot = await within(getAutoSnapshot(env, fetchFn, now, c, { timeoutMs: 250, intelligenceTimeoutMs: 120 }));
-  assert.equal(snapshot.stale, false);
-  assert.ok(row);
-  assert.equal(snapshot.models[0]?.modelId, scoredModel);
-});
+for (const catalogStalls of [false, true]) {
+  const optional = catalogStalls ? "board and account catalog" : "board";
+  test(`a stalled ${optional} cannot hold the market out of a cold snapshot`, async () => {
+    const now = Date.now();
+    let row, catalogSignal;
+    const env = snapshotFixture(true, now);
+    if (catalogStalls) env.INFERHUB_CATALOG_URL = "https://market.invalid/api/catalog";
+    env.ROUTING_DB.prepare = sql => ({ bind: (hour, payload) => ({
+      first: async () => sql.includes("id = 'auto'") ? row : null,
+      all: async () => ({ results: [] }),
+      run: async () => { if (sql.includes("VALUES ('auto',")) row = { hour, payload }; }
+    }) });
+    const scoredModel = "cx/gpt-6.1-terra"; // Recorded intelligence is available offline.
+    const fetchFn = async (requestUrl, options) => {
+      if (catalogStalls && requestUrl === env.INFERHUB_CATALOG_URL) catalogSignal = options.signal;
+      if (requestUrl !== `${url}/models`) return never();
+      await new Promise(resolve => setTimeout(resolve, 80));
+      return Response.json({ data: [{ id: scoredModel, pricing: { asks_in: [0.1], asks_out: [0.2] } }] });
+    };
+    const snapshot = await within(getAutoSnapshot(env, fetchFn, now, c, { timeoutMs: 250, intelligenceTimeoutMs: 120 }));
+    assert.equal(snapshot.stale, false);
+    assert.ok(row);
+    assert.equal(snapshot.models[0]?.modelId, scoredModel);
+    assert.equal(snapshot.models[0]?.accountEnabled, undefined);
+    if (catalogStalls) assert.equal(catalogSignal?.aborted, true);
+  });
+}

@@ -11,13 +11,14 @@
 (def ^:private board-json
   "const boardJson = JSON.stringify({board: {publishedOn: '2026-11-27'}, ranking: [
      {model: 'cx/gpt-6.2-sol', score: 55}, {model: 'ali/qwen4-max', score: 52},
-     {model: 'zai/glm-5.4', score: 50}]});")
+     {model: 'zai/glm-5.4', score: 50}, {model: 'ag/gemini-helium', score: 50},
+     {model: 'ag/gemini-4-carbon', score: 54}, {model: 'unmapped/model', score: 53}]});")
 
 (deftest worker-auto-keeps-the-bid-on-every-fallback
   (let [res (run-node-eval
              (str board-json "
               import worker from './src/worker.js';
-              let row = null, feedCalls = 0, boardCalls = 0; const sent = [], promises = [];
+              let row = null, feedCalls = 0, catalogCalls = 0, boardCalls = 0; const sent = [], promises = [];
               const db={prepare(sql) {return {bind(...args) {return {
                 async first() {return sql.includes('auto-intelligence') ? null : row;},
                 async run() {if (sql.includes('auto-intelligence')) return;
@@ -27,8 +28,21 @@
                 if (url.includes('models.fru.dev')) {boardCalls++; return new Response(boardJson, {status:200});}
                 if (url.endsWith('/models')) {feedCalls++; return new Response(JSON.stringify({data:[
                   {id:'cx/gpt-6.2-sol',supports_cache:true,pricing:{asks_in:[0.1],asks_out:[0.5, 0.55]}},
-                  {id:'ali/qwen4-max',pricing:{asks_in:[0.01],asks_out:[0.03, 0.04]}}
+                  {id:'ali/qwen4-max',pricing:{asks_in:[0.01],asks_out:[0.03, 0.04]}},
+                  {id:'ag/gemini-helium',pricing:{asks_in:[0.04],asks_out:[0.2, 0.3]}},
+                  {id:'ag/gemini-4-carbon',pricing:{asks_in:[0.04],asks_out:[0.2, 0.3]}},
+                  {id:'unmapped/model',pricing:{asks_in:[0.02],asks_out:[0.1, 0.15]}}
                 ]}),{status:200});}
+                if (url === 'https://inferhub.test/api/catalog') {catalogCalls++;
+                  if (opts.headers.Authorization !== 'Bearer key-from-test') throw new Error('catalog auth missing');
+                  return new Response(JSON.stringify([
+                    {prefix:'cx',enabled:true,upstreamDisabled:false,models:[{upstreamModelId:'gpt-6.2-sol',enabled:true,modelDisabled:false}]},
+                    {prefix:'ali',enabled:true,upstreamDisabled:false,models:[{upstreamModelId:'qwen4-max',enabled:true,modelDisabled:false}]},
+                    {prefix:'ag',enabled:true,upstreamDisabled:false,models:[
+                      {upstreamModelId:'gemini-helium',enabled:true,modelDisabled:false},
+                      {upstreamModelId:'gemini-4-carbon',enabled:false,modelDisabled:true}
+                    ]}
+                  ]),{status:200});}
                 const body=JSON.parse(opts.body);
                 sent.push({model:body.model,bid:opts.headers['x-max-output-price'],provider:opts.headers['X-InferHub-Provider']||null});
                 if (body.model==='cx/gpt-6.2-sol') return new Response('price moved',{status:402});
@@ -36,7 +50,8 @@
                 return new Response('data: '+JSON.stringify(answer)+'\\n\\ndata: [DONE]\\n\\n',
                   {status:200,headers:{'Content-Type':'text/event-stream'}});
               };
-              const env={ROUTING_DB:db,INFERHUB_API_KEY:'key-from-test',INFERHUB_BASE_URL:'https://example.test/v1'};
+              const env={ROUTING_DB:db,INFERHUB_API_KEY:'key-from-test',INFERHUB_BASE_URL:'https://example.test/v1',
+                INFERHUB_CATALOG_URL:'https://inferhub.test/api/catalog'};
               const ctx={waitUntil:p=>promises.push(p)};
               const request=() => new Request('https://worker.test/v1/chat/completions',{method:'POST',
                 headers:{'Content-Type':'application/json','X-Infered-Max-Price':'5'},
@@ -44,9 +59,9 @@
               const response=await worker.fetch(request(),env,ctx); const body=await response.text();
               const inspect=await worker.fetch(new Request('https://worker.test/v1/auto'),env,ctx);
               const snapshot=await inspect.json(); await Promise.all(promises);
-              console.log(JSON.stringify({status:response.status,body,sent,feedCalls,boardCalls,inspectStatus:inspect.status,
+              console.log(JSON.stringify({status:response.status,body,sent,feedCalls,catalogCalls,boardCalls,inspectStatus:inspect.status,
                 declared:snapshot.declared, parameters:snapshot.parameters,
-                snapshot:snapshot.models.map(m=>({id:m.modelId,askCount:m.askCount,
+                snapshot:snapshot.models.map(m=>({id:m.modelId,accountEnabled:m.accountEnabled,askCount:m.askCount,
                   inCapDepth:m.inCapDepth,depthPrice:m.depthPrice,
                   supportsCache:m.supportsCache,effectiveInput:m.effectiveInput}))}));"))]
     (is (= 200 (:status res)))
@@ -56,6 +71,7 @@
     (is (every? #(= "1" (:bid %)) (:sent res)))
     (is (every? #(nil? (:provider %)) (:sent res)) "synthetic node ids are not sent as real upstream sellers")
     (is (= 1 (:feedCalls res)) "the endpoint reads the shared snapshot")
+    (is (= 1 (:catalogCalls res)) "the account catalog is fetched once alongside the market snapshot")
     (is (= 6 (:boardCalls res))
         "the refresh reads the intelligence index and five supporting boards once; the served snapshot does not re-read them")
     (is (= 200 (:inspectStatus res)))
@@ -64,13 +80,26 @@
     (is (= {:maxOutputPrice 1 :order "measured-value" :refreshMs 300000 :exclude ["gemini4argon"]}
            (:parameters res)))
     (is (= [{:id "cx/gpt-6.2-sol" :askCount 2 :inCapDepth 2 :depthPrice 0.55}
-            {:id "ali/qwen4-max" :askCount 2 :inCapDepth 2 :depthPrice 0.04}]
+            {:id "ali/qwen4-max" :askCount 2 :inCapDepth 2 :depthPrice 0.04}
+            {:id "ag/gemini-helium" :askCount 2 :inCapDepth 2 :depthPrice 0.3}
+            {:id "unmapped/model" :askCount 2 :inCapDepth 2 :depthPrice 0.15}
+            {:id "ag/gemini-4-carbon" :askCount 2 :inCapDepth 2 :depthPrice 0.3}]
            (mapv #(select-keys % [:id :askCount :inCapDepth :depthPrice]) (:snapshot res)))
         "/v1/auto surfaces per-model ask depth: total asks, in-cap sellers, sustained price")
     (is (= [{:id "cx/gpt-6.2-sol" :supportsCache true :effectiveInput 0.055}
-            {:id "ali/qwen4-max" :supportsCache false :effectiveInput 0.01}]
+            {:id "ali/qwen4-max" :supportsCache false :effectiveInput 0.01}
+            {:id "ag/gemini-helium" :supportsCache false :effectiveInput 0.04}
+            {:id "unmapped/model" :supportsCache false :effectiveInput 0.02}
+            {:id "ag/gemini-4-carbon" :supportsCache false :effectiveInput 0.04}]
            (mapv #(select-keys % [:id :supportsCache :effectiveInput]) (:snapshot res)))
-        "/v1/auto surfaces the cache flag and the cache-adjusted input price")))
+        "/v1/auto surfaces the cache flag and the cache-adjusted input price")
+    (is (some #(= {:id "ag/gemini-helium" :accountEnabled true} (select-keys % [:id :accountEnabled])) (:snapshot res)))
+    (is (some #(= {:id "ag/gemini-4-carbon" :accountEnabled false} (select-keys % [:id :accountEnabled])) (:snapshot res)))
+    (is (some #(and (= "unmapped/model" (:id %)) (not (contains? % :accountEnabled))) (:snapshot res))
+        "unmapped candidates remain unknown")
+    (is (= ["cx/gpt-6.2-sol" "ali/qwen4-max" "ag/gemini-helium" "unmapped/model" "ag/gemini-4-carbon"]
+           (mapv :id (:snapshot res)))
+        "/v1/auto keeps enabled before unknown before disabled, preserving rank within each group")))
 
 (deftest worker-auto-fails-closed-without-a-durable-live-snapshot
   (let [res (run-node-eval

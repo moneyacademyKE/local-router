@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildAutoSnapshot, getAutoSnapshot, orderAutoCandidates } from "../src/router/auto.js";
 import { MARKET_CHAINS } from "../src/router/chains.js";
+import { accountEnabledFromCatalog } from "../src/router/market-feed.js";
 import { applyValueRanking } from "../src/router/health.js";
 import { intelligenceFromBoard } from "../src/router/intelligence.js";
 import { createMetricsStore } from "../src/router/metrics.js";
@@ -136,6 +137,91 @@ test("discovered chains keep recovery order when every member is unavailable", (
   assert.deepEqual(ids(orderAutoCandidates(unavailable, lane)), unavailable.map(m => m.modelId));
 });
 
+test("InferHub catalog state joins upstream and model switches without inventing unknowns", () => {
+  const enabled = accountEnabledFromCatalog([
+    { prefix: "ag", enabled: true, upstreamDisabled: false, models: [
+      { upstreamModelId: "gemini-helium", enabled: true, modelDisabled: false },
+      { upstreamModelId: "gemini-4-carbon", enabled: false, modelDisabled: true },
+      { upstreamModelId: "gemini-partial", enabled: true }
+    ] },
+    { prefix: "partial", enabled: true, models: [
+      { upstreamModelId: "model", enabled: true, modelDisabled: false }
+    ] },
+    { prefix: "partial-model", enabled: true, upstreamDisabled: false, models: [
+      { upstreamModelId: "model", enabled: true }
+    ] },
+    { prefix: "partial-upstream", enabled: true, models: [
+      { upstreamModelId: "model", enabled: true, modelDisabled: false }
+    ] },
+    { prefix: "upstream-off", enabled: false, models: [
+      { upstreamModelId: "model", enabled: true }
+    ] },
+    { prefix: "model-off", enabled: true, upstreamDisabled: false, models: [
+      { upstreamModelId: "model", enabled: true, modelDisabled: true }
+    ] },
+    { prefix: "upstream-enabled-model-off", enabled: true, upstreamDisabled: true, models: [
+      { upstreamModelId: "model", enabled: true, modelDisabled: false }
+    ] },
+    { prefix: "off", enabled: false, upstreamDisabled: true, models: [
+      { upstreamModelId: "model", enabled: true, modelDisabled: false }
+    ] }
+  ]);
+
+  assert.deepEqual(enabled, {
+    "ag/gemini-helium": true,
+    "ag/gemini-4-carbon": false,
+    "off/model": false,
+    "upstream-off/model": false,
+    "model-off/model": false,
+    "upstream-enabled-model-off/model": false
+  });
+  for (const id of ["ag/gemini-partial", "partial/model", "partial-model/model", "partial-upstream/model", "unmapped/model"])
+    assert.equal(enabled[id], undefined, `${id} remains unknown without complete positive evidence`);
+  assert.deepEqual(accountEnabledFromCatalog(null), {});
+});
+
+test("InferHub account-disabled models rank after enabled models, preserving each group's rank", () => {
+  const lane = MARKET_CHAINS["infered/auto"];
+  const state = accountEnabledFromCatalog([{ prefix: "fixture", enabled: true, upstreamDisabled: false, models: [
+    { upstreamModelId: "disabled-high", enabled: false, modelDisabled: true },
+    { upstreamModelId: "enabled-high", enabled: true, modelDisabled: false },
+    { upstreamModelId: "enabled-low", enabled: true, modelDisabled: false }
+  ] }]);
+  const rows = [
+    { modelId: "fixture/disabled-high", score: 90, completion: 0.1, prompt: 0.02 },
+    { modelId: "fixture/enabled-high", score: 80, completion: 0.1, prompt: 0.02 },
+    { modelId: "fixture/enabled-low", score: 30, completion: 0.1, prompt: 0.02 },
+    { modelId: "fixture/unknown", score: 70, completion: 0.1, prompt: 0.02 }
+  ].map(model => ({ ...model, ...(state[model.modelId] === undefined ? {} : { accountEnabled: state[model.modelId] }) }));
+  const ranked = [...rows].sort((a, b) => b.score - a.score);
+
+  assert.deepEqual(ids(orderAutoCandidates(ranked, lane)), [
+    "fixture/enabled-high", "fixture/enabled-low", "fixture/unknown", "fixture/disabled-high"
+  ]);
+});
+
+test("reserve and tool promotions cannot jump ahead of a known enabled-state group", () => {
+  const lane = MARKET_CHAINS["infered/auto"];
+  const rows = [
+    { modelId: "oai/gpt-6-luna", score: 28, completion: 0.1, accountEnabled: false },
+    { modelId: "fixture/enabled", score: 30, completion: 0.1, accountEnabled: true }
+  ];
+  assert.deepEqual(ids(orderAutoCandidates(rows, lane)), ["fixture/enabled", "oai/gpt-6-luna"]);
+});
+
+test("a disabled tool leader cannot take the enabled group's promotion", () => {
+  const lane = MARKET_CHAINS["infered/auto"];
+  const qualified = (value) => ({ value, maxOutputPrice: 0.5 });
+  const rows = [
+    { ...market[0], accountEnabled: true },
+    { ...market[1], accountEnabled: true, toolQualification: qualified(1) },
+    { ...market[2], accountEnabled: false, toolQualification: qualified(100) }
+  ];
+  const served = rankCandidates({ model: lane.model, metricsStore: createMetricsStore(),
+    autoSnapshot: { models: rows, toolPolicy: true } });
+  assert.deepEqual(ids(served), [sol, luna, azAstra]);
+});
+
 test("Gemini Helium is only assigned an evidence-backed live board score", () => {
   const offer = { id: "ag/gemini-helium", output_modality: "text",
     pricing: { asks_in: [0.0435], asks_out: [0.2175, 0.3, 0.5, 0.825] } };
@@ -143,7 +229,10 @@ test("Gemini Helium is only assigned an evidence-backed live board score", () =>
   const board = intelligenceFromBoard({ ranking: [{ model: "gemini-helium", name: "Gemini Helium", score: 55 }] });
   const scored = buildAutoSnapshot({ data: [offer] }, now, lane, board);
   const unscored = buildAutoSnapshot({ data: [offer] }, now, lane, null);
+  const enabled = buildAutoSnapshot({ data: [offer] }, now, lane, board, { "ag/gemini-helium": true });
 
+  assert.equal(enabled.models[0].accountEnabled, true);
+  assert.equal(scored.models[0].accountEnabled, undefined);
   assert.equal(scored.models[0].score, 55);
   assert.equal(scored.models[0].scoreSource, "board");
   assert.deepEqual(unscored.models, []);
