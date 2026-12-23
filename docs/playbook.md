@@ -63,6 +63,10 @@ Routing is data-driven from `src/router/catalog.js` — chains are plain arrays;
 
 The three `auto` products are **market chains**, not cascades: all three discover their members from the live feed (the only difference is the output bid, $0.50 vs $1.00 vs $1.50), each is served from a D1 snapshot of live asks refreshed every five minutes, every upstream attempt carries the chain's output bid, and `GET /v1/auto` / `GET /v1/auto-budget` / `GET /v1/auto-plus` show the served order. A model is scored by the Artificial Analysis intelligence index when it is on it, else by a weighted blend of five supporting boards mapped onto that index's scale. Details: `docs/auto-chain.md`.
 
+**Check account access first.** For all three Auto products, inspect `models[].accountEnabled`: `true` comes first, an absent field means unknown, and `false` comes last. Measured ranking, tool leads and the reserve operate within that priority. An enabled model can still have exhausted sellers. If a model is missing, also check `health.refused`, `excluded` and `unscored`.
+
+The refresh reads `INFERHUB_CATALOG_URL` alongside quotes. Only configure a trusted InferHub endpoint: it receives the worker's API key. A missing URL, denied management read or timeout leaves access unknown. Check `stale` and `refreshedAt` before acting on a snapshot. See [ADR 0007](adr/0007-auto-account-enablement.md).
+
 - Unknown/unregistered model names and requests without a model fall to `infered/glm-budget`.
 - Budget ladder: $0.50 tier-0 ceiling (spot asks only), then an unconstrained last-resort tier that admits official list prices (counted as `officialLastResortServes` on `/v1/metrics`).
 - `cx/gpt-6-astra` is ceiling-exempt: any verified spot ask is eligible.
