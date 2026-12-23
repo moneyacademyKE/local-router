@@ -81,14 +81,17 @@ export async function recordAttempts(env, { requestedModel, failoverErrors, serv
  *                  current rather than averaged into invisibility;
  *   streak — consecutive failures at the tail, which is what makes the
  *                  cooldown tier possible at all. */
-export async function aggregateHealth(db, now = Date.now()) {
+export async function aggregateHealth(db, now = Date.now(), signal) {
   const window = `-${HEALTH_WINDOW_HOURS} hours`;
+  // Prefer the window's time range to scanning the retained week in model order.
+  const recent = "FROM routing_attempts INDEXED BY idx_routing_attempts_ts WHERE ts >= datetime('now', ?1)";
+  signal?.throwIfAborted();
   const res = await db.prepare(
     "SELECT model, SUM(ok) AS ok, SUM(1 - ok) AS fail, " +
     "CAST(AVG(CASE WHEN ok = 1 THEN latency_ms END) AS INTEGER) AS avg_ms, " +
     "CAST(strftime('%s', MAX(CASE WHEN ok = 1 THEN ts END)) AS INTEGER) AS last_ok_s, " +
     "CAST(strftime('%s', MAX(CASE WHEN ok = 0 THEN ts END)) AS INTEGER) AS last_fail_s " +
-    "FROM routing_attempts WHERE ts >= datetime('now', ?1) GROUP BY model"
+    recent + " GROUP BY model"
   ).bind(window).all();
   const rows = res?.results || [];
   const models = {};
@@ -118,13 +121,13 @@ export async function aggregateHealth(db, now = Date.now()) {
   // timeout, its slow-but-working calls get cut, and the failures brand it
   // unreliable — the measurement meant to protect it is what punishes it.
   // timeout.js refuses to act on a figure below its confidence floor.
+  signal?.throwIfAborted();
   const p90 = await db.prepare(
     "SELECT model, latency_ms, cnt FROM (" +
     "  SELECT model, latency_ms, " +
     "    ROW_NUMBER() OVER (PARTITION BY model ORDER BY latency_ms) AS rn, " +
     "    COUNT(*) OVER (PARTITION BY model) AS cnt " +
-    "  FROM routing_attempts " +
-    "  WHERE ok = 1 AND latency_ms IS NOT NULL AND ts >= datetime('now', ?1)" +
+    recent + " AND ok = 1 AND latency_ms IS NOT NULL" +
     ") WHERE rn = max(1, CAST(cnt * 0.9 AS INTEGER))"
   ).bind(window).all().catch(() => ({ results: [] }));
   for (const r of p90?.results || []) {
@@ -136,9 +139,9 @@ export async function aggregateHealth(db, now = Date.now()) {
   }
 
   // Failure classes per model: the same "fail" split by what actually happened.
+  signal?.throwIfAborted();
   const classes = await db.prepare(
-    "SELECT model, status, COUNT(*) AS n FROM routing_attempts " +
-    "WHERE ts >= datetime('now', ?1) GROUP BY model, status"
+    "SELECT model, status, COUNT(*) AS n " + recent + " GROUP BY model, status"
   ).bind(window).all().catch(() => ({ results: [] }));
   const fleetClasses = {};
   for (const c of classes?.results || []) {
@@ -159,10 +162,11 @@ export async function aggregateHealth(db, now = Date.now()) {
   // ts rides along because a refusal verdict is about NOW: how long ago the
   // account last refused this model is what tells a live refusal from a
   // stale one.
+  signal?.throwIfAborted();
   const tail = await db.prepare(
     "SELECT model, ok, status, error, ts, rn FROM (SELECT model, ok, status, error, ts, " +
     "ROW_NUMBER() OVER (PARTITION BY model ORDER BY id DESC) AS rn " +
-    "FROM routing_attempts WHERE ts >= datetime('now', ?1)) WHERE rn <= 6"
+    recent + ") WHERE rn <= 6"
   ).bind(window).all().catch(() => ({ results: [] }));
   const tails = new Map();
   for (const t of tail?.results || []) {
@@ -192,6 +196,7 @@ export async function aggregateHealth(db, now = Date.now()) {
   // Vendor health comes from the same rows the model health above reads, but
   // over the ledger's full retention: a dead relay goes quiet, and a quiet
   // relay must not read as untried (see vendor.js).
+  signal?.throwIfAborted();
   const vendors = await aggregateVendors(db);
   return {
     windowHours: HEALTH_WINDOW_HOURS,
@@ -207,32 +212,43 @@ export async function aggregateHealth(db, now = Date.now()) {
   };
 }
 
-/** Reads the cached health payload, aggregating and re-caching when it is
- * older than the heartbeat. A read failure degrades to "no measurement",
- * which the ranking treats as neutral — never as a demotion. */
+/** A cache miss or a failed read must never turn a request into a history scan. */
 export async function loadHealth(db, now = Date.now()) {
   try {
     const row = await db.prepare(
       "SELECT payload FROM auto_chain_snapshot WHERE id = ?1"
     ).bind(HEALTH_ROW_ID).first();
-    if (row) {
-      const cached = JSON.parse(row.payload);
-      if (Number(cached?.computedAt) > now - HEALTH_FRESH_MS) return cached;
-    }
-  } catch { /* fall through to a fresh aggregation */ }
-  try {
-    const health = await aggregateHealth(db, now);
-    const hour = Math.floor(now / (60 * 60 * 1000));
-    await db.prepare(
-      "INSERT INTO auto_chain_snapshot (id, hour, payload) VALUES (?1, ?2, ?3) " +
-      "ON CONFLICT(id) DO UPDATE SET hour=excluded.hour, payload=excluded.payload"
-    ).bind(HEALTH_ROW_ID, hour, JSON.stringify(health)).run();
-    // Retention: the ledger is evidence, not an archive.
-    await db.prepare(
-      "DELETE FROM routing_attempts WHERE ts < datetime('now', ?1)"
-    ).bind(`-${ATTEMPT_RETENTION_DAYS} days`).run().catch(() => {});
-    return health;
+    const health = row && JSON.parse(row.payload);
+    const age = now - health?.computedAt;
+    return Number.isFinite(health?.computedAt) && age >= 0 && age < HEALTH_FRESH_MS &&
+      health.models && typeof health.models === "object" && !Array.isArray(health.models) ? health : null;
   } catch { return null; }
+}
+
+/** Scheduled only. Claim the half-hour in D1, retaining the last good payload
+ * until the new measurements are ready. A late writer cannot replace a newer tick. */
+export async function refreshHealth(db, now, signal) {
+  const tick = Math.floor(now / HEALTH_FRESH_MS);
+  const claim = await db.prepare(
+    "INSERT INTO auto_chain_snapshot (id, hour, payload) VALUES (?1, ?2, '{}') " +
+    "ON CONFLICT(id) DO UPDATE SET hour=excluded.hour " +
+    "WHERE excluded.hour > auto_chain_snapshot.hour RETURNING hour"
+  ).bind(HEALTH_ROW_ID, tick).first();
+  signal.throwIfAborted();
+  if (!claim) return loadHealth(db, now);
+  const health = await aggregateHealth(db, now, signal);
+  signal.throwIfAborted();
+  const published = await db.prepare(
+    "UPDATE auto_chain_snapshot SET payload=?3 WHERE id=?1 AND hour=?2 RETURNING hour"
+  ).bind(HEALTH_ROW_ID, tick, JSON.stringify(health)).first();
+  signal.throwIfAborted();
+  if (!published) return null;
+  await db.prepare(
+    "DELETE FROM routing_attempts WHERE ts < datetime('now', ?1)"
+  ).bind(`-${ATTEMPT_RETENTION_DAYS} days`).run().catch(() => {
+    console.error("heartbeat: attempt retention failed");
+  });
+  return health;
 }
 
 /** Attaches reliability/speed/value to each snapshot member and orders by

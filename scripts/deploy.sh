@@ -50,7 +50,7 @@ CHAINS="$(node --input-type=module -e "${src_js} console.log(Object.keys(MARKET_
 # current-period board row serves the OLD board with the NEW code (2026-11-29:
 # the blend shipped but stayed dark for a whole period because this row was
 # missing from the bust). The id comes from intelligence.js, never restated.
-ROWS="$(node --input-type=module -e "${src_js} const ids = [INTELLIGENCE_ROW_ID, 'auto-health', ...Object.values(MARKET_CHAINS).flatMap(c => [c.rowId, c.quotaRowId])]; console.log(ids.map(id => \"'\" + id + \"'\").join(', '))")"
+ROWS="$(node --input-type=module -e "${src_js} const ids = [INTELLIGENCE_ROW_ID, ...Object.values(MARKET_CHAINS).flatMap(c => [c.rowId, c.quotaRowId])]; console.log(ids.map(id => \"'\" + id + \"'\").join(', '))")"
 PRODUCTS="$(node --input-type=module -e "${src_js} console.log(Object.keys(VIRTUAL_ALIASES).sort().join(' '))")"
 # What a chain fixes, read from the code: a declared chain its member list, a
 # discovered one its parameters (its candidates come from the live market).
@@ -88,13 +88,8 @@ done
 }
 
 echo "== 4/5  bust the auto snapshot cache (rows: ${ROWS}) =="
-# The health row is DELETED, not zeroed: its freshness is judged by the
-# computedAt stamp inside the payload, not by the hour column, so setting
-# hour = 0 leaves a cached payload (possibly written by the previous
-# version, before a new field existed) in place until it expires. Deleting
-# it forces the next request to re-aggregate with this build's code.
-wrangler d1 execute "$DB_NAME" --remote --command \
-  "DELETE FROM auto_chain_snapshot WHERE id = 'auto-health';"
+# Keep the scheduled health payload and its half-hour claim intact. Only the
+# heartbeat rebuilds health; a deployment must not force degraded routing.
 wrangler d1 execute "$DB_NAME" --remote --command \
   "UPDATE auto_chain_snapshot SET hour = 0 WHERE id IN (${ROWS});"
 

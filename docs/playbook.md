@@ -93,6 +93,22 @@ bb scripts/d1-audit.bb
 bb scripts/d1-check.bb
 ```
 
+### Auto health and D1 load
+
+The half-hour Worker heartbeat writes one health snapshot shared by all three
+Auto lanes. Requests read it without rebuilding it. If it is missing or older
+than 30 minutes, `/v1/auto` reports `healthDegraded`; the router keeps market
+order and continues to use available quota evidence. Decision and attempt
+logging continue. Leave `auto-health` intact when deploying; see
+[ADR 0008](adr/0008-scheduled-auto-health.md).
+
+When investigating `infered-routing`, use Cloudflare D1 Insights rather than
+repeatedly refreshing `/analytics`. With Wrangler authenticated, run
+`bunx wrangler@4.163.0 d1 insights infered-routing --time-period=1h --sort-by=reads --limit=10 --json`.
+Compare rows read, query count and duration over windows with comparable
+traffic; check Worker logs for overload errors that fail before SQL starts.
+After deploying, verify the build at `/v1/models` and confirm the next
+scheduled tick advances `/v1/auto`'s `health.computedAt`.
 ### Billed cost on the wire
 A client prices a served call from the **first** usage frame it sees, and most
 clients latch that frame and ignore later ones. The seller bills on the
